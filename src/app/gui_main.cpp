@@ -1,6 +1,6 @@
 #include "camera.h"
+#include "map_renderer.h"
 #include "mesh_construction.h"
-#include "mesh_renderer.h"
 
 #include <glad/gl.h>
 #include <GLFW/glfw3.h>
@@ -37,7 +37,7 @@ struct AppState {
   bool showPrimalDebug = false;
   bool showDual = true;
   bool enableMorph = true;
-  PerformanceMode performanceMode = PerformanceMode::Balanced;
+  MapPerformanceMode performanceMode = MapPerformanceMode::Balanced;
 
   bool needsRebuild = true;
   bool dragging = false;
@@ -47,7 +47,7 @@ struct AppState {
   int framebufferHeight = kWindowHeight;
 
   Camera camera;
-  std::shared_ptr<MeshRenderer> renderer;
+  std::shared_ptr<MapRenderer> renderer;
   std::shared_ptr<MeshConstructor> mesh;
   std::string earthStatus;
   double lastRebuildMs = 0.0;
@@ -58,8 +58,8 @@ void glfwErrorCallback(int error, const char* description) {
   std::cerr << "[GLFW Error " << error << "]: " << description << '\n';
 }
 
-Visibility getVisibility(const AppState& state) {
-  return Visibility{
+MapRenderVisibility getVisibility(const AppState& state) {
+  return MapRenderVisibility{
     state.showEarth,
     state.showEarthDebug,
     state.showReferenceGlobe,
@@ -74,7 +74,7 @@ Visibility getVisibility(const AppState& state) {
 void rebuildMesh(AppState& state) {
   const auto started = std::chrono::steady_clock::now();
   state.mesh = std::make_shared<MeshConstructor>(state.radius, static_cast<uint16_t>(state.frequency));
-  state.renderer->setMeshConstruct(state.mesh);
+  state.renderer->setTileMesh(state.mesh);
   const auto finished = std::chrono::steady_clock::now();
   state.lastRebuildMs = std::chrono::duration<double, std::milli>(finished - started).count();
   state.needsRebuild = false;
@@ -164,13 +164,13 @@ float computeMorphFactor(const AppState& state) {
   return factor * factor * (3.0f - 2.0f * factor);
 }
 
-const char* performanceModeLabel(PerformanceMode mode) {
+const char* performanceModeLabel(MapPerformanceMode mode) {
   switch (mode) {
-    case PerformanceMode::Quality:
+    case MapPerformanceMode::Quality:
       return "Quality";
-    case PerformanceMode::Balanced:
+    case MapPerformanceMode::Balanced:
       return "Balanced";
-    case PerformanceMode::Performance:
+    case MapPerformanceMode::Performance:
       return "Performance";
   }
   return "Balanced";
@@ -181,14 +181,14 @@ void applyPerformanceDefaults(AppState& state) {
     return;
   }
 
-  if (state.performanceMode != PerformanceMode::Quality) {
+  if (state.performanceMode != MapPerformanceMode::Quality) {
     state.showEarthDebug = false;
     state.showReferenceGlobe = false;
     state.showIcosahedron = false;
     state.showSubdivision = false;
     state.showPrimalDebug = false;
   }
-  if (state.performanceMode == PerformanceMode::Performance) {
+  if (state.performanceMode == MapPerformanceMode::Performance) {
     state.showPrimal = false;
     state.showDual = false;
   }
@@ -213,7 +213,7 @@ void renderUi(AppState& state) {
     rebuildRequested |= ImGui::SliderScalar("Radius", ImGuiDataType_Double, &state.radius, &minRadius, &maxRadius, "%.2f");
     int modeIndex = static_cast<int>(state.performanceMode);
     if (ImGui::Combo("Render Mode", &modeIndex, "Quality\0Balanced\0Performance\0")) {
-      state.performanceMode = static_cast<PerformanceMode>(modeIndex);
+      state.performanceMode = static_cast<MapPerformanceMode>(modeIndex);
       state.renderer->setPerformanceMode(state.performanceMode);
       applyPerformanceDefaults(state);
     }
@@ -254,14 +254,14 @@ void renderUi(AppState& state) {
 
     ImGui::SeparatorText("Performance");
     ImGui::Text("Mode: %s", performanceModeLabel(state.performanceMode));
-    ImGui::Text("Bake samples/axis: %d", state.renderer->getEarthBakeSamplesPerAxis());
+    ImGui::Text("Bake samples/axis: %d", state.renderer->getRasterBakeSamplesPerAxis());
     ImGui::Text("Last rebuild: %.1f ms", state.lastRebuildMs);
     ImGui::Text("Frame time: %.2f ms (%.1f FPS)", state.frameTimeMs, state.frameTimeMs > 0.0 ? 1000.0 / state.frameTimeMs : 0.0);
 
     if (state.mesh) {
       const Mesh& subdivided = state.mesh->getSubdividedMesh();
       const Mesh& dual = state.mesh->getDualMesh();
-      const DualTopologyReport& report = state.renderer->getValidationReport();
+      const DualTopologyReport& report = state.renderer->getTopologyReport();
       ImGui::SeparatorText("Counts");
       ImGui::Text("Subdivided vertices: %ld", static_cast<long>(subdivided.vertices.cols()));
       ImGui::Text("Subdivided faces:    %ld", static_cast<long>(subdivided.faces.size()));
@@ -314,11 +314,11 @@ int main() {
   }
 
   AppState state;
-  state.renderer = std::make_shared<MeshRenderer>();
+  state.renderer = std::make_shared<MapRenderer>();
   state.renderer->setPerformanceMode(state.performanceMode);
   state.camera.setPerspective(45.0f, static_cast<float>(kWindowWidth) / static_cast<float>(kWindowHeight), 0.1f, 100.0f);
   std::string textureError;
-  if (state.renderer->loadEarthTexture("assets/earth/blue_marble_5400x2700_december.jpg", textureError)) {
+  if (state.renderer->loadRasterImage("assets/earth/blue_marble_5400x2700_december.jpg", textureError)) {
     state.earthStatus = "Loaded assets/earth/blue_marble_5400x2700_december.jpg";
   } else {
     state.earthStatus = "Earth raster load failed: " + textureError;
@@ -370,7 +370,7 @@ int main() {
     Eigen::Matrix4f vp = state.camera.getProjectionMatrix() * state.camera.getViewMatrix();
     glm::mat4 glmVp;
     std::memcpy(&glmVp[0][0], vp.data(), 16 * sizeof(float));
-    state.renderer->renderAllMeshes(glmVp, getVisibility(state), state.camera.getEyePosition(), computeMorphFactor(state));
+    state.renderer->render(MapViewState{glmVp, state.camera.getEyePosition(), computeMorphFactor(state)}, getVisibility(state));
 
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
     glfwSwapBuffers(window);

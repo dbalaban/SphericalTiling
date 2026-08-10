@@ -64,7 +64,7 @@ struct GLMesh {
 };
 
 struct GLColorMesh {
-  GLuint vao=0, vbo=0, cbo=0, lbo=0, pbo=0, ebo=0;
+  GLuint vao=0, vbo=0, cbo=0, ebo=0;
   GLsizei indexCount=0;
 
   GLColorMesh() = default;
@@ -75,8 +75,8 @@ struct GLColorMesh {
   GLColorMesh& operator=(GLColorMesh&& o) noexcept {
     if (this == &o) return *this;
     destroy();
-    vao=o.vao; vbo=o.vbo; cbo=o.cbo; lbo=o.lbo; pbo=o.pbo; ebo=o.ebo; indexCount=o.indexCount;
-    o.vao=o.vbo=o.cbo=o.lbo=o.pbo=o.ebo=0; o.indexCount=0;
+    vao=o.vao; vbo=o.vbo; cbo=o.cbo; ebo=o.ebo; indexCount=o.indexCount;
+    o.vao=o.vbo=o.cbo=o.ebo=0; o.indexCount=0;
     return *this;
   }
 
@@ -85,10 +85,8 @@ struct GLColorMesh {
     if (vao) glDeleteVertexArrays(1,&vao);
     if (vbo) glDeleteBuffers(1,&vbo);
     if (cbo) glDeleteBuffers(1,&cbo);
-    if (lbo) glDeleteBuffers(1,&lbo);
-    if (pbo) glDeleteBuffers(1,&pbo);
     if (ebo) glDeleteBuffers(1,&ebo);
-    vao=vbo=cbo=lbo=pbo=ebo=0; indexCount=0;
+    vao=vbo=cbo=ebo=0; indexCount=0;
   }
 };
 

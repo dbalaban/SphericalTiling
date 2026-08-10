@@ -4,14 +4,15 @@ C++17 spherical tiling experiments centered on Goldberg class-I subdivision and 
 
 ## Current Status
 
-The default build is the geometric core plus a CLI demo. A lightweight GUI viewer is also available behind a CMake flag for visual inspection of the generated tilings, Earth-colored dual cells, and the first sphere-to-local-flat zoom morph.
+The default build is the geometric core plus a CLI demo. A reusable OpenGL map-rendering module is available behind the GUI build flag, with the Earth viewer acting as a sample app on top of that module.
 
 ## What Works
 
 - Goldberg class-I subdivision of an icosahedron on a sphere
 - Construction of primal adjacency rings and dual polygon cells
 - CLI demo that reports mesh counts for a chosen radius and subdivision frequency
-- GUI viewer that renders Earth-colored dual cells plus the icosahedron, subdivision, primal, and dual debug overlays
+- A map-rendering module that bakes raster imagery into atlas-backed dual-cell textures
+- An Earth viewer that renders the tiled globe plus the icosahedron, subdivision, primal, and dual debug overlays
 
 ## Dependencies
 
@@ -23,7 +24,25 @@ The default build is the geometric core plus a CLI demo. A lightweight GUI viewe
 
 ### Optional modules
 
-- GLFW, OpenGL, GLM, GLAD, and ImGui for the GUI viewer
+- OpenGL, GLM, and GLAD for the reusable map-rendering module
+- GLFW and ImGui for the sample GUI viewer
+
+## Rendering Module
+
+The public rendering API lives in:
+
+- `src/lib/visualization/include/map_renderer.h`
+- `src/lib/visualization/include/raster_image.h`
+- `src/lib/visualization/include/camera.h`
+
+The intended flow is:
+
+1. Build a tiled spherical mesh with `MeshConstructor`
+2. Load any lat/lon raster into `RasterImage`
+3. Feed both into `MapRenderer`
+4. Render with a `MapViewState` and `MapRenderVisibility`
+
+The bundled GUI executable is one consumer of that API, not the API itself.
 
 ## Building
 

@@ -12,11 +12,25 @@ target_link_libraries(spherical_tiling_demo PRIVATE
 )
 
 if(SPHERICAL_TILING_BUILD_GUI)
+    find_package(glfw3 REQUIRED)
+
     add_executable(spherical_tiling_gui
         gui_main.cpp
+        ${CMAKE_SOURCE_DIR}/third_party/imgui/imgui.cpp
+        ${CMAKE_SOURCE_DIR}/third_party/imgui/imgui_draw.cpp
+        ${CMAKE_SOURCE_DIR}/third_party/imgui/imgui_tables.cpp
+        ${CMAKE_SOURCE_DIR}/third_party/imgui/imgui_widgets.cpp
+        ${CMAKE_SOURCE_DIR}/third_party/imgui/backends/imgui_impl_glfw.cpp
+        ${CMAKE_SOURCE_DIR}/third_party/imgui/backends/imgui_impl_opengl3.cpp
+    )
+    target_compile_definitions(spherical_tiling_gui PRIVATE IMGUI_IMPL_OPENGL_LOADER_GLAD)
+    target_include_directories(spherical_tiling_gui PRIVATE
+        ${CMAKE_SOURCE_DIR}/third_party/imgui
+        ${CMAKE_SOURCE_DIR}/third_party/imgui/backends
     )
     target_link_libraries(spherical_tiling_gui PRIVATE
         geometric
-        visualization
+        map_render
+        glfw
     )
 endif()

@@ -1,4 +1,4 @@
-#include "earth_texture.h"
+#include "raster_image.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -22,9 +22,9 @@ float clampUnit(float value) {
   return std::max(0.0f, std::min(1.0f, value));
 }
 
-}
+} // namespace
 
-bool EarthTexture::load(const std::string& path, std::string& error) {
+bool RasterImage::load(const std::string& path, std::string& error) {
   int channels = 0;
   unsigned char* data = stbi_load(path.c_str(), &width_, &height_, &channels, 3);
   if (!data) {
@@ -44,7 +44,7 @@ bool EarthTexture::load(const std::string& path, std::string& error) {
   return true;
 }
 
-Eigen::Vector3f EarthTexture::sampleBilinear(float u, float v) const {
+Eigen::Vector3f RasterImage::sampleBilinear(float u, float v) const {
   if (!loaded_ || width_ <= 0 || height_ <= 0) {
     return Eigen::Vector3f(0.2f, 0.25f, 0.3f);
   }
