@@ -67,6 +67,10 @@ MapPerformanceMode MapRenderer::getPerformanceMode() const {
   return fromInternal(impl_->getPerformanceMode());
 }
 
+void MapRenderer::setTileColorMode(MapTileColorMode mode) {
+  impl_->setTileColorMode(mode);
+}
+
 int MapRenderer::getRasterBakeSamplesPerAxis() const {
   return impl_->getEarthBakeSamplesPerAxis();
 }
@@ -75,7 +79,12 @@ const DualTopologyReport& MapRenderer::getTopologyReport() const {
   return impl_->getValidationReport();
 }
 
-void MapRenderer::render(const MapViewState& viewState, const MapRenderVisibility& visibility) {
+int MapRenderer::getHexPatchCenterCell() const {
+  return impl_->getHexPatchCenterCell();
+}
+
+std::optional<int> MapRenderer::render(const MapViewState& viewState, const MapRenderVisibility& visibility,
+                                      std::optional<MapPickPixel> pick) {
   const Visibility internalVisibility{
     visibility.showTileSurface,
     visibility.showTileDebugColors,
@@ -86,11 +95,7 @@ void MapRenderer::render(const MapViewState& viewState, const MapRenderVisibilit
     visibility.showPrimalDebugMesh,
     visibility.showDualMesh,
   };
-  impl_->renderAllMeshes(
-      viewState.mvpMatrix,
-      internalVisibility,
-      viewState.cameraPosition,
-      viewState.morphFactor);
+  return impl_->renderAllMeshes(viewState, internalVisibility, pick);
 }
 
 } // namespace spherical_tiling

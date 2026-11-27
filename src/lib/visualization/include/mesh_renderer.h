@@ -8,9 +8,13 @@
 #include <vector>
 
 #include "earth_texture.h"
+#include "map_renderer.h"
 #include "mesh_construction.h"
 
 namespace spherical_tiling {
+
+class HexPatchMotion;
+using TileVertexKey = Eigen::Matrix<GLuint, 2, 1>;
 
 enum MeshType {
   ICOSAHEDRON,
@@ -165,7 +169,9 @@ public:
   bool loadEarthTexture(const std::string& path, std::string& error);
   const std::string& getEarthTexturePath() const;
   const DualTopologyReport& getValidationReport() const { return validation_; }
+  int getHexPatchCenterCell() const;
   void setPerformanceMode(PerformanceMode mode);
+  void setTileColorMode(MapTileColorMode mode);
   PerformanceMode getPerformanceMode() const { return performanceMode_; }
   int getEarthBakeSamplesPerAxis() const;
     
@@ -174,7 +180,8 @@ public:
   void renderColoredMesh(const GLColorMesh& mesh, const glm::mat4& mvpMatrix, float shadingStrength);
   void renderAtlasMesh(const GLAtlasMesh& mesh, const glm::mat4& mvpMatrix);
   void renderTexturedMesh(const GLTexturedMesh& mesh, const glm::mat4& mvpMatrix);
-  void renderAllMeshes(const glm::mat4& mvpMatrix, const Visibility& vis, const Eigen::Vector3f& cameraPosition, float morphFactor);
+  std::optional<int> renderAllMeshes(const MapViewState& view, const Visibility& vis,
+                                     std::optional<MapPickPixel> pick);
     
 private:
   void setupShaders();
@@ -184,15 +191,17 @@ private:
   void createGLAtlasMesh(GLAtlasMesh& glMesh);
   void createGLTexturedMesh(GLTexturedMesh& glMesh);
   void uploadMeshes();
-  void uploadMeshToGL(const Vertices& V, const Edges& E, GLMesh& glMesh);
+  void uploadMeshToGL(const Vertices& V, const Edges& E, GLMesh& glMesh, bool usePatchTargets = false);
   void uploadColorMeshToGL(const std::vector<Eigen::Vector3f>& positions,
                            const std::vector<Eigen::Vector3f>& colors,
+                           const std::vector<TileVertexKey>& keys,
                            const std::vector<GLuint>& indices,
                            GLColorMesh& glMesh);
   void uploadAtlasMeshToGL(const std::vector<Eigen::Vector3f>& positions,
                            const std::vector<Eigen::Vector2f>& atlasUvs,
                            const std::vector<float>& atlasIndices,
                            const std::vector<Eigen::Vector3f>& fallbackColors,
+                           const std::vector<TileVertexKey>& keys,
                            const std::vector<GLuint>& indices,
                            GLAtlasMesh& glMesh);
   void uploadTexturedMeshToGL(const std::vector<Eigen::Vector3f>& positions,
@@ -206,7 +215,11 @@ private:
   Eigen::Vector3f sampleDualFaceColor(const Face& face) const;
   bool pointInPolygon(const Eigen::Vector2d& point, const std::vector<Eigen::Vector2d>& polygon) const;
   float smoothstep(float edge0, float edge1, float value) const;
-  void applyMorphUniforms(GLuint program, const glm::mat4& mvpMatrix, const Eigen::Vector3f& cameraPosition, float morphFactor) const;
+  void applyMorphUniforms(GLuint program, const glm::mat4& mvpMatrix, const Eigen::Vector3f& cameraPosition, float morphFactor, float patchFactor = 0.0f) const;
+  void updatePatchTexture();
+  std::optional<int> pickTile(const MapPickPixel& pixel, const MapViewState& view,
+                              bool showReference, float morphFactor, float patchFactor);
+  void drawTileOutline(int tile, const glm::vec3& color);
   void uploadEarthTextureToGL();
   Eigen::Vector3f sampleEarthAtDirection(const Eigen::Vector3f& direction) const;
   void rebuildEarthTileAtlases();
@@ -214,9 +227,29 @@ private:
   ConstMeshConstructorPtr mesh_;
   EarthTexture earthTexture_;
   DualTopologyReport validation_;
+  std::unique_ptr<HexPatchMotion> patchMotion_;
+  GLuint patchTexture_ = 0;
+  std::vector<Eigen::Vector4f> patchOffsets_;
+  std::vector<int> patchVertices_;
+  GLuint pickProgram_ = 0;
+  GLuint pickFramebuffer_ = 0;
+  GLuint pickColor_ = 0;
+  GLuint pickDepth_ = 0;
+  GLuint tileOutlineBuffer_ = 0;
+  struct CachedPick {
+    MapPickPixel pixel;
+    glm::mat4 mvp;
+    Eigen::Vector3f cameraPosition;
+    float morphFactor;
+    float patchFactor;
+    bool showReference;
+    std::optional<int> tile;
+  };
+  std::optional<CachedPick> cachedPick_;
   std::vector<TileVisual> tileVisuals_;
   std::vector<Eigen::Vector3f> dualCellColors_;
   PerformanceMode performanceMode_;
+  MapTileColorMode tileColorMode_ = MapTileColorMode::Terrain;
     
   // Shader program
   GLuint shaderProgram_;
@@ -235,6 +268,7 @@ private:
   GLint texturedMvpLocation_;
   GLint morphMvpLocation_;
   GLint morphFactorLocation_;
+  GLint patchFactorLocation_;
   GLint morphAnchorLocation_;
   GLint morphEastLocation_;
   GLint morphNorthLocation_;
@@ -242,6 +276,7 @@ private:
   GLint morphStartAngleLocation_;
   GLint morphEndAngleLocation_;
   GLint colorMorphFactorLocation_;
+  GLint colorPatchFactorLocation_;
   GLint colorMorphAnchorLocation_;
   GLint colorMorphEastLocation_;
   GLint colorMorphNorthLocation_;
@@ -249,6 +284,7 @@ private:
   GLint colorMorphStartAngleLocation_;
   GLint colorMorphEndAngleLocation_;
   GLint atlasMorphFactorLocation_;
+  GLint atlasPatchFactorLocation_;
   GLint atlasMorphAnchorLocation_;
   GLint atlasMorphEastLocation_;
   GLint atlasMorphNorthLocation_;

@@ -1,4 +1,5 @@
 #include "mesh_renderer.h"
+#include "hex_patch.h"
 #include "templated_geometry.h"
 
 #include <algorithm>
@@ -20,6 +21,50 @@ constexpr int kTileTextureStride = kTileTextureResolution + 2 * kTileTexturePadd
 constexpr int kTileAtlasSize = 4096;
 constexpr int kMaxTileAtlases = 8;
 
+std::vector<double> normalizedTileMetrics(const MeshConstructor& mesh, MapTileColorMode mode) {
+  const Mesh& dual = mesh.getDualMesh();
+  const double radius = mesh.getRadius();
+  std::vector<double> values;
+  values.reserve(dual.faces.size());
+  std::vector<Vertex> corners;
+  corners.reserve(6);
+  for (const Face& face : dual.faces) {
+    corners.clear();
+    for (int vertex : face) {
+      corners.push_back(dual.vertices.col(vertex) / radius);
+    }
+    const double area = sphericalPolygonAreaT(corners, 1.0);
+    double perimeter = 0.0;
+    if (mode == MapTileColorMode::AreaPerPerimeter) {
+      for (std::size_t i = 0; i < corners.size(); ++i) {
+        const Vertex& a = corners[i];
+        const Vertex& b = corners[(i + 1) % corners.size()];
+        perimeter += std::atan2(a.cross(b).norm(), a.dot(b));
+      }
+    }
+    // Radius cancels when each metric is divided by its median.
+    values.push_back(perimeter > 0.0 ? area / perimeter : area);
+  }
+  if (values.empty()) {
+    return values;
+  }
+  auto ordered = values;
+  std::sort(ordered.begin(), ordered.end());
+  const double median = (ordered[(ordered.size() - 1) / 2] + ordered[ordered.size() / 2]) * 0.5;
+  for (double& value : values) {
+    value = median > 0.0 ? value / median : 1.0;
+  }
+  return values;
+}
+
+Eigen::Vector3f tileMetricColor(double ratio) {
+  const Eigen::Vector3f cool(0.12f, 0.35f, 0.85f);
+  const Eigen::Vector3f neutral(0.90f, 0.90f, 0.90f);
+  const Eigen::Vector3f hot(0.85f, 0.16f, 0.10f);
+  const float offset = static_cast<float>(std::clamp((ratio - 1.0) / 0.05, -1.0, 1.0));
+  return neutral + std::abs(offset) * ((offset < 0.0f ? cool : hot) - neutral);
+}
+
 double unwrapLongitude(double lon, double reference) {
   while (lon - reference > kPiD) {
     lon -= 2.0 * kPiD;
@@ -30,12 +75,38 @@ double unwrapLongitude(double lon, double reference) {
   return lon;
 }
 
+// Positions and optional dual-vertex/tile IDs share the VAO's position buffer.
+void uploadPositions(GLuint buffer, const void* positions, GLsizeiptr bytes,
+                     const std::vector<TileVertexKey>& keys) {
+  glBindBuffer(GL_ARRAY_BUFFER, buffer);
+  const auto keyBytes = static_cast<GLsizeiptr>(keys.size() * sizeof(TileVertexKey));
+  if (keys.empty()) {
+    glBufferData(GL_ARRAY_BUFFER, bytes, positions, GL_STATIC_DRAW);
+  } else {
+    glBufferData(GL_ARRAY_BUFFER, bytes + keyBytes, nullptr, GL_STATIC_DRAW);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, bytes, positions);
+    glBufferSubData(GL_ARRAY_BUFFER, bytes, keyBytes, keys.data());
+    glVertexAttribIPointer(4, 2, GL_UNSIGNED_INT, sizeof(TileVertexKey), reinterpret_cast<void*>(bytes));
+  }
+  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Eigen::Vector3f), nullptr);
+  glEnableVertexAttribArray(0);
+  if (keys.empty()) {
+    glDisableVertexAttribArray(4);
+  } else {
+    glEnableVertexAttribArray(4);
+  }
 }
 
-// Simple vertex shader
-static const char* vertexShaderSource = R"(
-#version 330 core
+constexpr int kPatchTextureUnit = 8;
+constexpr int kPatchTextureWidth = 1024;
+
+}
+
+static const char* tileVertexDeformation = R"(
 layout (location = 0) in vec3 aPos;
+layout (location = 4) in uvec2 aTileKey;
+uniform sampler2D uPatchOffsets;
+uniform float uPatchFactor;
 
 uniform mat4 uMVP;
 uniform float uMorphFactor;
@@ -47,6 +118,12 @@ uniform float uMorphStartAngle;
 uniform float uMorphEndAngle;
 
 vec3 morphPosition(vec3 spherical) {
+    if (uPatchFactor != 0.0) {
+        int width = textureSize(uPatchOffsets, 0).x;
+        int id = int(aTileKey.x);
+        return spherical + uPatchFactor * texelFetch(uPatchOffsets, ivec2(id % width, id / width), 0).xyz;
+    }
+    if (uMorphFactor == 0.0) return spherical;
     vec3 unit = normalize(spherical);
     float anchorDot = clamp(dot(unit, uMorphAnchor), -1.0, 1.0);
     float angle = acos(anchorDot);
@@ -57,6 +134,11 @@ vec3 morphPosition(vec3 spherical) {
     vec3 planar = uMorphAnchor * uSphereRadius + uMorphEast * x + uMorphNorth * y;
     return mix(spherical, planar, blend);
 }
+
+)";
+
+// Simple vertex shader
+static const char* vertexShaderSource = R"(
 
 void main() {
     gl_Position = uMVP * vec4(morphPosition(aPos), 1.0);
@@ -76,36 +158,13 @@ void main() {
 )";
 
 static const char* colorVertexShaderSource = R"(
-#version 330 core
-layout (location = 0) in vec3 aPos;
 layout (location = 1) in vec3 aColor;
-
-uniform mat4 uMVP;
-uniform float uMorphFactor;
-uniform vec3 uMorphAnchor;
-uniform vec3 uMorphEast;
-uniform vec3 uMorphNorth;
-uniform float uSphereRadius;
-uniform float uMorphStartAngle;
-uniform float uMorphEndAngle;
-
 out vec3 vColor;
 out vec3 vNormal;
-
-vec3 morphPosition(vec3 spherical) {
-    vec3 unit = normalize(spherical);
-    float anchorDot = clamp(dot(unit, uMorphAnchor), -1.0, 1.0);
-    float angle = acos(anchorDot);
-    float locality = 1.0 - smoothstep(uMorphStartAngle, uMorphEndAngle, angle);
-    float blend = uMorphFactor * locality;
-    float x = uSphereRadius * asin(clamp(dot(unit, uMorphEast), -1.0, 1.0));
-    float y = uSphereRadius * asin(clamp(dot(unit, uMorphNorth), -1.0, 1.0));
-    vec3 planar = uMorphAnchor * uSphereRadius + uMorphEast * x + uMorphNorth * y;
-    return mix(spherical, planar, blend);
-}
-
+flat out uint vTileId;
 void main() {
     gl_Position = uMVP * vec4(morphPosition(aPos), 1.0);
+    vTileId = aTileKey.y;
     vColor = aColor;
     vNormal = normalize(aPos);
 }
@@ -127,39 +186,21 @@ void main() {
 }
 )";
 
-static const char* atlasVertexShaderSource = R"(
+static const char* pickFragmentShaderSource = R"(
 #version 330 core
-layout (location = 0) in vec3 aPos;
+flat in uint vTileId;
+layout (location = 0) out uint tileId;
+void main() { tileId = vTileId; }
+)";
+
+static const char* atlasVertexShaderSource = R"(
 layout (location = 1) in vec2 aUv;
 layout (location = 2) in float aAtlasIndex;
 layout (location = 3) in vec3 aFallbackColor;
-
-uniform mat4 uMVP;
-uniform float uMorphFactor;
-uniform vec3 uMorphAnchor;
-uniform vec3 uMorphEast;
-uniform vec3 uMorphNorth;
-uniform float uSphereRadius;
-uniform float uMorphStartAngle;
-uniform float uMorphEndAngle;
-
 out vec2 vUv;
 out vec3 vNormal;
 out vec3 vFallbackColor;
 flat out int vAtlasIndex;
-
-vec3 morphPosition(vec3 spherical) {
-    vec3 unit = normalize(spherical);
-    float anchorDot = clamp(dot(unit, uMorphAnchor), -1.0, 1.0);
-    float angle = acos(anchorDot);
-    float locality = 1.0 - smoothstep(uMorphStartAngle, uMorphEndAngle, angle);
-    float blend = uMorphFactor * locality;
-    float x = uSphereRadius * asin(clamp(dot(unit, uMorphEast), -1.0, 1.0));
-    float y = uSphereRadius * asin(clamp(dot(unit, uMorphNorth), -1.0, 1.0));
-    vec3 planar = uMorphAnchor * uSphereRadius + uMorphEast * x + uMorphNorth * y;
-    return mix(spherical, planar, blend);
-}
-
 void main() {
     gl_Position = uMVP * vec4(morphPosition(aPos), 1.0);
     vUv = aUv;
@@ -250,8 +291,9 @@ void main() {
 }
 )";
 
-MeshRenderer::MeshRenderer() 
-    : performanceMode_(PerformanceMode::Balanced),
+MeshRenderer::MeshRenderer()
+    : patchMotion_(std::make_unique<HexPatchMotion>()),
+      performanceMode_(PerformanceMode::Balanced),
       shaderProgram_(0),
       colorShaderProgram_(0),
       atlasShaderProgram_(0),
@@ -302,6 +344,12 @@ MeshRenderer::MeshRenderer()
 }
 
 MeshRenderer::~MeshRenderer() {
+  glDeleteProgram(pickProgram_);
+  glDeleteFramebuffers(1, &pickFramebuffer_);
+  glDeleteRenderbuffers(1, &pickDepth_);
+  glDeleteRenderbuffers(1, &pickColor_);
+  glDeleteTextures(1, &patchTexture_);
+  glDeleteBuffers(1, &tileOutlineBuffer_);
   if (shaderProgram_) glDeleteProgram(shaderProgram_);
   if (colorShaderProgram_) glDeleteProgram(colorShaderProgram_);
   if (atlasShaderProgram_) glDeleteProgram(atlasShaderProgram_);
@@ -379,7 +427,29 @@ int MeshRenderer::getEarthBakeSamplesPerAxis() const {
   return 8;
 }
 
-void MeshRenderer::uploadMeshToGL(const Vertices& V, const Edges& E, GLMesh& glMesh) {
+int MeshRenderer::getHexPatchCenterCell() const {
+  return patchMotion_->centerCell();
+}
+
+void MeshRenderer::updatePatchTexture() {
+  cachedPick_.reset();
+  for (int vertex : patchVertices_) {
+    patchOffsets_[vertex].setZero();
+  }
+  patchVertices_.clear();
+  for (const auto& [vertex, offset] : patchMotion_->offsets()) {
+    patchOffsets_[vertex].head<3>() = offset.cast<float>();
+    patchVertices_.push_back(vertex);
+  }
+  glActiveTexture(GL_TEXTURE0 + kPatchTextureUnit);
+  glBindTexture(GL_TEXTURE_2D, patchTexture_);
+  glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kPatchTextureWidth,
+                  static_cast<GLsizei>(patchOffsets_.size() / kPatchTextureWidth),
+                  GL_RGBA, GL_FLOAT, patchOffsets_.data());
+  glActiveTexture(GL_TEXTURE0);
+}
+
+void MeshRenderer::uploadMeshToGL(const Vertices& V, const Edges& E, GLMesh& glMesh, bool usePatchTargets) {
   if (V.cols()==0 || E.empty()) {
     glMesh.indexCount = 0;
     glBindVertexArray(0);
@@ -389,8 +459,14 @@ void MeshRenderer::uploadMeshToGL(const Vertices& V, const Edges& E, GLMesh& glM
 
   // Upload vertex data
   Eigen::Matrix3Xf V_float = V.cast<float>();
-  glBindBuffer(GL_ARRAY_BUFFER, glMesh.vbo);
-  glBufferData(GL_ARRAY_BUFFER, V_float.size() * sizeof(float), V_float.data(), GL_STATIC_DRAW);
+  std::vector<TileVertexKey> keys;
+  if (usePatchTargets) {
+    keys.reserve(V.cols());
+    for (Eigen::Index vertex = 0; vertex < V.cols(); ++vertex) {
+      keys.emplace_back(static_cast<GLuint>(vertex), 0u);
+    }
+  }
+  uploadPositions(glMesh.vbo, V_float.data(), V_float.size() * sizeof(float), keys);
 
   // Upload index data
   std::vector<GLuint> indices;
@@ -403,15 +479,12 @@ void MeshRenderer::uploadMeshToGL(const Vertices& V, const Edges& E, GLMesh& glM
   glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.size() * sizeof(GLuint), indices.data(), GL_STATIC_DRAW);
   glMesh.indexCount = static_cast<GLsizei>(indices.size());
 
-  // Set vertex attribute pointers
-  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3*sizeof(float), (void*)0);
-  glEnableVertexAttribArray(0);
-
   glBindVertexArray(0);
 }
 
 void MeshRenderer::uploadColorMeshToGL(const std::vector<Eigen::Vector3f>& positions,
                                        const std::vector<Eigen::Vector3f>& colors,
+                                       const std::vector<TileVertexKey>& keys,
                                        const std::vector<GLuint>& indices,
                                        GLColorMesh& glMesh) {
   if (positions.empty() || colors.empty() || indices.empty()) {
@@ -422,13 +495,7 @@ void MeshRenderer::uploadColorMeshToGL(const std::vector<Eigen::Vector3f>& posit
 
   glBindVertexArray(glMesh.vao);
 
-  glBindBuffer(GL_ARRAY_BUFFER, glMesh.vbo);
-  glBufferData(GL_ARRAY_BUFFER,
-               static_cast<GLsizeiptr>(positions.size() * sizeof(Eigen::Vector3f)),
-               positions.data(),
-               GL_STATIC_DRAW);
-  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Eigen::Vector3f), (void*)0);
-  glEnableVertexAttribArray(0);
+  uploadPositions(glMesh.vbo, positions.data(), positions.size() * sizeof(Eigen::Vector3f), keys);
 
   glBindBuffer(GL_ARRAY_BUFFER, glMesh.cbo);
   glBufferData(GL_ARRAY_BUFFER,
@@ -452,6 +519,7 @@ void MeshRenderer::uploadAtlasMeshToGL(const std::vector<Eigen::Vector3f>& posit
                                        const std::vector<Eigen::Vector2f>& atlasUvs,
                                        const std::vector<float>& atlasIndices,
                                        const std::vector<Eigen::Vector3f>& fallbackColors,
+                                       const std::vector<TileVertexKey>& keys,
                                        const std::vector<GLuint>& indices,
                                        GLAtlasMesh& glMesh) {
   if (positions.empty() || atlasUvs.empty() || atlasIndices.empty() || fallbackColors.empty() || indices.empty()) {
@@ -462,10 +530,7 @@ void MeshRenderer::uploadAtlasMeshToGL(const std::vector<Eigen::Vector3f>& posit
 
   glBindVertexArray(glMesh.vao);
 
-  glBindBuffer(GL_ARRAY_BUFFER, glMesh.vbo);
-  glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(positions.size() * sizeof(Eigen::Vector3f)), positions.data(), GL_STATIC_DRAW);
-  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Eigen::Vector3f), (void*)0);
-  glEnableVertexAttribArray(0);
+  uploadPositions(glMesh.vbo, positions.data(), positions.size() * sizeof(Eigen::Vector3f), keys);
 
   glBindBuffer(GL_ARRAY_BUFFER, glMesh.uvbo);
   glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(atlasUvs.size() * sizeof(Eigen::Vector2f)), atlasUvs.data(), GL_STATIC_DRAW);
@@ -555,7 +620,22 @@ void MeshRenderer::uploadMeshes() {
   uploadMeshToGL(primal.vertices, subdivision.edges, primalMesh_);
   // primal edges store neighborhood rings for debugging purposes
   uploadMeshToGL(primal.vertices, primal.edges, primalDebugMesh_);
-  uploadMeshToGL(dual.vertices, dual.edges, dualMesh_);
+  patchMotion_->reset();
+  patchVertices_.clear();
+  cachedPick_.reset();
+  const auto rows = static_cast<GLsizei>((dual.vertices.cols() + kPatchTextureWidth - 1) / kPatchTextureWidth);
+  patchOffsets_.assign(static_cast<std::size_t>(rows) * kPatchTextureWidth, Eigen::Vector4f::Zero());
+  if (patchTexture_ == 0) {
+    glGenTextures(1, &patchTexture_);
+  }
+  glActiveTexture(GL_TEXTURE0 + kPatchTextureUnit);
+  glBindTexture(GL_TEXTURE_2D, patchTexture_);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, kPatchTextureWidth, rows, 0,
+               GL_RGBA, GL_FLOAT, patchOffsets_.data());
+  glActiveTexture(GL_TEXTURE0);
+  uploadMeshToGL(dual.vertices, dual.edges, dualMesh_, true);
   validation_ = validateDualTopology(*mesh_);
   buildEarthSurfaceMesh();
   bakeDualCellColors();
@@ -578,7 +658,8 @@ void MeshRenderer::setupShaders() {
     std::cerr << "ERROR: Failed to create vertex shader" << std::endl;
     throw std::runtime_error("Failed to create vertex shader");
   }
-  glShaderSource(vertexShader, 1, &vertexShaderSource, nullptr);
+  const char* vertexShaderParts[] = {"#version 330 core\n", tileVertexDeformation, vertexShaderSource};
+  glShaderSource(vertexShader, 3, vertexShaderParts, nullptr);
   glCompileShader(vertexShader);
     
   // Check for compile errors
@@ -627,6 +708,7 @@ void MeshRenderer::setupShaders() {
   colorLocation_ = glGetUniformLocation(shaderProgram_, "uColor");
   morphMvpLocation_ = mvpLocation_;
   morphFactorLocation_ = glGetUniformLocation(shaderProgram_, "uMorphFactor");
+  patchFactorLocation_ = glGetUniformLocation(shaderProgram_, "uPatchFactor");
   morphAnchorLocation_ = glGetUniformLocation(shaderProgram_, "uMorphAnchor");
   morphEastLocation_ = glGetUniformLocation(shaderProgram_, "uMorphEast");
   morphNorthLocation_ = glGetUniformLocation(shaderProgram_, "uMorphNorth");
@@ -635,7 +717,8 @@ void MeshRenderer::setupShaders() {
   morphEndAngleLocation_ = glGetUniformLocation(shaderProgram_, "uMorphEndAngle");
 
   GLuint colorVertexShader = glCreateShader(GL_VERTEX_SHADER);
-  glShaderSource(colorVertexShader, 1, &colorVertexShaderSource, nullptr);
+  const char* colorVertexShaderParts[] = {"#version 330 core\n", tileVertexDeformation, colorVertexShaderSource};
+  glShaderSource(colorVertexShader, 3, colorVertexShaderParts, nullptr);
   glCompileShader(colorVertexShader);
   glGetShaderiv(colorVertexShader, GL_COMPILE_STATUS, &success);
   if (!success) {
@@ -668,10 +751,25 @@ void MeshRenderer::setupShaders() {
     throw std::runtime_error("Color shader program linking failed");
   }
 
+  const GLuint pickFragment = glCreateShader(GL_FRAGMENT_SHADER);
+  glShaderSource(pickFragment, 1, &pickFragmentShaderSource, nullptr);
+  glCompileShader(pickFragment);
+  pickProgram_ = glCreateProgram();
+  glAttachShader(pickProgram_, colorVertexShader);
+  glAttachShader(pickProgram_, pickFragment);
+  glLinkProgram(pickProgram_);
+  glGetProgramiv(pickProgram_, GL_LINK_STATUS, &success);
+  glDeleteShader(pickFragment);
+  if (!success) {
+    char log[512];
+    glGetProgramInfoLog(pickProgram_, sizeof(log), nullptr, log);
+    throw std::runtime_error(std::string("Tile picking shader failed: ") + log);
+  }
   glDeleteShader(colorVertexShader);
   glDeleteShader(colorFragmentShader);
   colorMvpLocation_ = glGetUniformLocation(colorShaderProgram_, "uMVP");
   colorMorphFactorLocation_ = glGetUniformLocation(colorShaderProgram_, "uMorphFactor");
+  colorPatchFactorLocation_ = glGetUniformLocation(colorShaderProgram_, "uPatchFactor");
   colorMorphAnchorLocation_ = glGetUniformLocation(colorShaderProgram_, "uMorphAnchor");
   colorMorphEastLocation_ = glGetUniformLocation(colorShaderProgram_, "uMorphEast");
   colorMorphNorthLocation_ = glGetUniformLocation(colorShaderProgram_, "uMorphNorth");
@@ -680,7 +778,8 @@ void MeshRenderer::setupShaders() {
   colorMorphEndAngleLocation_ = glGetUniformLocation(colorShaderProgram_, "uMorphEndAngle");
 
   GLuint atlasVertexShader = glCreateShader(GL_VERTEX_SHADER);
-  glShaderSource(atlasVertexShader, 1, &atlasVertexShaderSource, nullptr);
+  const char* atlasVertexShaderParts[] = {"#version 330 core\n", tileVertexDeformation, atlasVertexShaderSource};
+  glShaderSource(atlasVertexShader, 3, atlasVertexShaderParts, nullptr);
   glCompileShader(atlasVertexShader);
   glGetShaderiv(atlasVertexShader, GL_COMPILE_STATUS, &success);
   if (!success) {
@@ -723,6 +822,7 @@ void MeshRenderer::setupShaders() {
     atlasSamplerLocations_[i] = glGetUniformLocation(atlasShaderProgram_, uniformName.c_str());
   }
   atlasMorphFactorLocation_ = glGetUniformLocation(atlasShaderProgram_, "uMorphFactor");
+  atlasPatchFactorLocation_ = glGetUniformLocation(atlasShaderProgram_, "uPatchFactor");
   atlasMorphAnchorLocation_ = glGetUniformLocation(atlasShaderProgram_, "uMorphAnchor");
   atlasMorphEastLocation_ = glGetUniformLocation(atlasShaderProgram_, "uMorphEast");
   atlasMorphNorthLocation_ = glGetUniformLocation(atlasShaderProgram_, "uMorphNorth");
@@ -782,7 +882,8 @@ void MeshRenderer::setupShaders() {
 void MeshRenderer::applyMorphUniforms(GLuint program,
                                       const glm::mat4& mvpMatrix,
                                       const Eigen::Vector3f& cameraPosition,
-                                      float morphFactor) const {
+                                      float morphFactor,
+                                      float patchFactor) const {
   Eigen::Vector3f anchor = cameraPosition.normalized();
   Eigen::Vector3f ref(0.0f, 0.0f, 1.0f);
   if (std::abs(anchor.dot(ref)) > 0.95f) {
@@ -794,6 +895,7 @@ void MeshRenderer::applyMorphUniforms(GLuint program,
 
   GLint mvpLocation = morphMvpLocation_;
   GLint factorLocation = morphFactorLocation_;
+  GLint patchLocation = patchFactorLocation_;
   GLint anchorLocation = morphAnchorLocation_;
   GLint eastLocation = morphEastLocation_;
   GLint northLocation = morphNorthLocation_;
@@ -803,6 +905,7 @@ void MeshRenderer::applyMorphUniforms(GLuint program,
   if (program == colorShaderProgram_) {
     mvpLocation = colorMvpLocation_;
     factorLocation = colorMorphFactorLocation_;
+    patchLocation = colorPatchFactorLocation_;
     anchorLocation = colorMorphAnchorLocation_;
     eastLocation = colorMorphEastLocation_;
     northLocation = colorMorphNorthLocation_;
@@ -812,15 +915,27 @@ void MeshRenderer::applyMorphUniforms(GLuint program,
   } else if (program == atlasShaderProgram_) {
     mvpLocation = atlasMvpLocation_;
     factorLocation = atlasMorphFactorLocation_;
+    patchLocation = atlasPatchFactorLocation_;
     anchorLocation = atlasMorphAnchorLocation_;
     eastLocation = atlasMorphEastLocation_;
     northLocation = atlasMorphNorthLocation_;
     radiusLocation = atlasMorphRadiusLocation_;
     startAngleLocation = atlasMorphStartAngleLocation_;
     endAngleLocation = atlasMorphEndAngleLocation_;
+  } else if (program == pickProgram_) {
+    mvpLocation = glGetUniformLocation(program, "uMVP");
+    factorLocation = glGetUniformLocation(program, "uMorphFactor");
+    patchLocation = glGetUniformLocation(program, "uPatchFactor");
+    anchorLocation = glGetUniformLocation(program, "uMorphAnchor");
+    eastLocation = glGetUniformLocation(program, "uMorphEast");
+    northLocation = glGetUniformLocation(program, "uMorphNorth");
+    radiusLocation = glGetUniformLocation(program, "uSphereRadius");
+    startAngleLocation = glGetUniformLocation(program, "uMorphStartAngle");
+    endAngleLocation = glGetUniformLocation(program, "uMorphEndAngle");
   } else if (program == texturedShaderProgram_) {
     mvpLocation = texturedMvpLocation_;
     factorLocation = texturedMorphFactorLocation_;
+    patchLocation = -1;
     anchorLocation = texturedMorphAnchorLocation_;
     eastLocation = texturedMorphEastLocation_;
     northLocation = texturedMorphNorthLocation_;
@@ -831,6 +946,10 @@ void MeshRenderer::applyMorphUniforms(GLuint program,
 
   glUniformMatrix4fv(mvpLocation, 1, GL_FALSE, &mvpMatrix[0][0]);
   glUniform1f(factorLocation, morphFactor);
+  glUniform1f(patchLocation, patchFactor);
+  if (patchLocation >= 0) {
+    glUniform1i(glGetUniformLocation(program, "uPatchOffsets"), kPatchTextureUnit);
+  }
   glUniform3fv(anchorLocation, 1, anchor.data());
   glUniform3fv(eastLocation, 1, east.data());
   glUniform3fv(northLocation, 1, north.data());
@@ -1011,11 +1130,16 @@ void MeshRenderer::buildEarthMesh() {
   }
 
   const Mesh& dual = mesh_->getDualMesh();
+  const auto metrics = tileColorMode_ == MapTileColorMode::Terrain
+      ? std::vector<double>{}
+      : normalizedTileMetrics(*mesh_, tileColorMode_);
   std::vector<Eigen::Vector3f> positions;
   std::vector<Eigen::Vector3f> colors;
+  std::vector<TileVertexKey> keys;
   std::vector<GLuint> indices;
   positions.reserve(dual.faces.size() * 6);
   colors.reserve(dual.faces.size() * 6);
+  keys.reserve(dual.faces.size() * 6);
   indices.reserve(dual.faces.size() * 12);
 
   for (std::size_t faceIndex = 0; faceIndex < dual.faces.size(); ++faceIndex) {
@@ -1024,13 +1148,17 @@ void MeshRenderer::buildEarthMesh() {
       continue;
     }
     const GLuint baseIndex = static_cast<GLuint>(positions.size());
-    const Eigen::Vector3f color = faceIndex < dualCellColors_.size()
+    Eigen::Vector3f color = faceIndex < dualCellColors_.size()
       ? dualCellColors_[faceIndex]
       : Eigen::Vector3f(0.6f, 0.6f, 0.6f);
+    if (!metrics.empty()) {
+      color = tileMetricColor(metrics[faceIndex]);
+    }
 
     for (int i = 0; i < face.size(); ++i) {
       positions.push_back(dual.vertices.col(face[i]).cast<float>());
       colors.push_back(color);
+      keys.emplace_back(static_cast<GLuint>(face[i]), static_cast<GLuint>(faceIndex + 1));
     }
 
     for (int i = 1; i < face.size() - 1; ++i) {
@@ -1040,7 +1168,15 @@ void MeshRenderer::buildEarthMesh() {
     }
   }
 
-  uploadColorMeshToGL(positions, colors, indices, earthMesh_);
+  uploadColorMeshToGL(positions, colors, keys, indices, earthMesh_);
+}
+
+void MeshRenderer::setTileColorMode(MapTileColorMode mode) {
+  if (tileColorMode_ == mode) {
+    return;
+  }
+  tileColorMode_ = mode;
+  buildEarthMesh();
 }
 
 Eigen::Vector3f MeshRenderer::sampleEarthAtDirection(const Eigen::Vector3f& direction) const {
@@ -1186,11 +1322,13 @@ void MeshRenderer::buildEarthAtlasMesh() {
   std::vector<Eigen::Vector2f> atlasUvs;
   std::vector<float> atlasIndices;
   std::vector<Eigen::Vector3f> fallbackColors;
+  std::vector<TileVertexKey> keys;
   std::vector<GLuint> indices;
   positions.reserve(dual.faces.size() * 6);
   atlasUvs.reserve(dual.faces.size() * 6);
   atlasIndices.reserve(dual.faces.size() * 6);
   fallbackColors.reserve(dual.faces.size() * 6);
+  keys.reserve(dual.faces.size() * 6);
   indices.reserve(dual.faces.size() * 12);
 
   for (std::size_t faceIndex = 0; faceIndex < dual.faces.size(); ++faceIndex) {
@@ -1230,6 +1368,7 @@ void MeshRenderer::buildEarthAtlasMesh() {
       atlasUvs.push_back(visual.atlasUvMin + uv01.cwiseProduct(visual.atlasUvMax - visual.atlasUvMin));
       atlasIndices.push_back(static_cast<float>(visual.atlasIndex));
       fallbackColors.push_back(visual.baseColor);
+      keys.emplace_back(static_cast<GLuint>(face[i]), static_cast<GLuint>(faceIndex + 1));
     }
 
     for (int i = 1; i < face.size() - 1; ++i) {
@@ -1239,7 +1378,7 @@ void MeshRenderer::buildEarthAtlasMesh() {
     }
   }
 
-  uploadAtlasMeshToGL(positions, atlasUvs, atlasIndices, fallbackColors, indices, earthAtlasMesh_);
+  uploadAtlasMeshToGL(positions, atlasUvs, atlasIndices, fallbackColors, keys, indices, earthAtlasMesh_);
 }
 
 void MeshRenderer::buildEarthSurfaceMesh() {
@@ -1319,20 +1458,151 @@ void MeshRenderer::uploadEarthTextureToGL() {
   glBindTexture(GL_TEXTURE_2D, 0);
 }
 
-void MeshRenderer::renderAllMeshes(const glm::mat4& mvpMatrix, const Visibility& vis, const Eigen::Vector3f& cameraPosition, float morphFactor) {
-  if (vis.isReferenceGlobeVisible_) {
+std::optional<int> MeshRenderer::pickTile(const MapPickPixel& pixel, const MapViewState& view,
+                                         bool showReference, float morphFactor, float patchFactor) {
+  if (pixel.x < 0 || pixel.x >= pixel.width || pixel.y < 0 || pixel.y >= pixel.height ||
+      earthMesh_.indexCount == 0) {
+    return std::nullopt;
+  }
+  if (cachedPick_) {
+    const auto& previous = *cachedPick_;
+    if (pixel.x == previous.pixel.x && pixel.y == previous.pixel.y &&
+        pixel.width == previous.pixel.width && pixel.height == previous.pixel.height &&
+        view.mvpMatrix == previous.mvp && view.cameraPosition == previous.cameraPosition &&
+        morphFactor == previous.morphFactor && patchFactor == previous.patchFactor &&
+        showReference == previous.showReference) {
+      return previous.tile;
+    }
+  }
+  GLint drawFramebuffer, readFramebuffer, viewport[4];
+  glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFramebuffer);
+  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFramebuffer);
+  glGetIntegerv(GL_VIEWPORT, viewport);
+  if (!pickFramebuffer_) {
+    glGenFramebuffers(1, &pickFramebuffer_);
+    glGenRenderbuffers(1, &pickColor_);
+    glGenRenderbuffers(1, &pickDepth_);
+    GLint previousRenderbuffer;
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &previousRenderbuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER, pickFramebuffer_);
+    glBindRenderbuffer(GL_RENDERBUFFER, pickColor_);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_R32UI, 1, 1);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, pickColor_);
+    glBindRenderbuffer(GL_RENDERBUFFER, pickDepth_);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, 1, 1);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, pickDepth_);
+    glBindRenderbuffer(GL_RENDERBUFFER, previousRenderbuffer);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+      glBindFramebuffer(GL_DRAW_FRAMEBUFFER, drawFramebuffer);
+      glBindFramebuffer(GL_READ_FRAMEBUFFER, readFramebuffer);
+      glDeleteFramebuffers(1, &pickFramebuffer_);
+      glDeleteRenderbuffers(1, &pickColor_);
+      glDeleteRenderbuffers(1, &pickDepth_);
+      pickFramebuffer_ = pickColor_ = pickDepth_ = 0;
+      throw std::runtime_error("Tile picking framebuffer is incomplete");
+    }
+  } else {
+    glBindFramebuffer(GL_FRAMEBUFFER, pickFramebuffer_);
+  }
+  const bool scissor = glIsEnabled(GL_SCISSOR_TEST);
+  glDisable(GL_SCISSOR_TEST);
+  glViewport(0, 0, 1, 1);
+  const GLuint background[4]{};
+  const GLfloat depth = 1.0f;
+  glClearBufferuiv(GL_COLOR, 0, background);
+  glClearBufferfv(GL_DEPTH, 0, &depth);
+
+  // Crop the projection to exactly the requested screen pixel, preserving depth.
+  glm::mat4 crop(1.0f);
+  crop[0][0] = static_cast<float>(pixel.width);
+  crop[1][1] = static_cast<float>(pixel.height);
+  crop[3][0] = static_cast<float>(pixel.width - 2 * pixel.x - 1);
+  crop[3][1] = static_cast<float>(2 * pixel.y + 1 - pixel.height);
+  const glm::mat4 mvp = crop * view.mvpMatrix;
+  if (showReference) {
+    glDrawBuffer(GL_NONE);
+    glUseProgram(texturedShaderProgram_);
+    applyMorphUniforms(texturedShaderProgram_, mvp, view.cameraPosition, morphFactor);
+    renderTexturedMesh(earthSurfaceMesh_, mvp);
+    glDrawBuffer(GL_COLOR_ATTACHMENT0);
+  }
+  glUseProgram(pickProgram_);
+  applyMorphUniforms(pickProgram_, mvp, view.cameraPosition, morphFactor, patchFactor);
+  glEnable(GL_POLYGON_OFFSET_FILL);
+  glPolygonOffset(1.0f, 1.0f);
+  glBindVertexArray(earthMesh_.vao);
+  glDrawElements(GL_TRIANGLES, earthMesh_.indexCount, GL_UNSIGNED_INT, nullptr);
+  glBindVertexArray(0);
+  glDisable(GL_POLYGON_OFFSET_FILL);
+  GLuint id = 0;
+  glReadPixels(0, 0, 1, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, &id);
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, drawFramebuffer);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, readFramebuffer);
+  glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+  if (scissor) {
+    glEnable(GL_SCISSOR_TEST);
+  }
+  const auto tile = id == 0 ? std::nullopt : std::optional<int>(static_cast<int>(id - 1));
+  cachedPick_ = CachedPick{pixel, view.mvpMatrix, view.cameraPosition, morphFactor, patchFactor,
+                           showReference, tile};
+  return tile;
+}
+
+void MeshRenderer::drawTileOutline(int tile, const glm::vec3& color) {
+  const auto& faces = mesh_->getDualMesh().faces;
+  if (tile < 0 || static_cast<std::size_t>(tile) >= faces.size()) {
+    return;
+  }
+  if (!tileOutlineBuffer_) {
+    glGenBuffers(1, &tileOutlineBuffer_);
+  }
+  const Face& corners = faces[tile];
+  const Eigen::Matrix<GLuint, Eigen::Dynamic, 1> indices = corners.cast<GLuint>();
+  glUniform3fv(colorLocation_, 1, &color[0]);
+  glBindVertexArray(dualMesh_.vao);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, tileOutlineBuffer_);
+  glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.size() * sizeof(GLuint), indices.data(), GL_STREAM_DRAW);
+  glDrawElements(GL_LINE_LOOP, static_cast<GLsizei>(indices.size()), GL_UNSIGNED_INT, nullptr);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, dualMesh_.ebo);
+  glBindVertexArray(0);
+}
+
+std::optional<int> MeshRenderer::renderAllMeshes(const MapViewState& view, const Visibility& vis,
+                                                std::optional<MapPickPixel> pick) {
+  if (!mesh_) {
+    return std::nullopt;
+  }
+  const auto& mvpMatrix = view.mvpMatrix;
+  const auto& cameraPosition = view.cameraPosition;
+  const float morphFactor = view.useLocalHexPatches ? 0.0f : view.morphFactor;
+  const float patchFactor = view.useLocalHexPatches ? view.morphFactor : 0.0f;
+  if (patchFactor > 0.0f && cameraPosition.squaredNorm() > 0.0f &&
+      patchMotion_->update(*mesh_, cameraPosition.normalized().cast<double>(), view.elapsedSeconds)) {
+    updatePatchTexture();
+  }
+  glActiveTexture(GL_TEXTURE0 + kPatchTextureUnit);
+  glBindTexture(GL_TEXTURE_2D, patchTexture_);
+  glActiveTexture(GL_TEXTURE0);
+  const bool showMetric = tileColorMode_ != MapTileColorMode::Terrain;
+  const bool showTileFill = showMetric || vis.isEarthVisible_ || vis.isEarthDebugVisible_;
+  const bool showReference = !showMetric && vis.isReferenceGlobeVisible_;
+  const bool tilesVisible = showTileFill || vis.isDualMeshVisible_;
+  const auto hovered = pick && tilesVisible
+      ? pickTile(*pick, view, showReference, morphFactor, patchFactor)
+      : std::nullopt;
+  if (!showMetric && vis.isReferenceGlobeVisible_) {
     glUseProgram(texturedShaderProgram_);
     applyMorphUniforms(texturedShaderProgram_, mvpMatrix, cameraPosition, morphFactor);
     renderTexturedMesh(earthSurfaceMesh_, mvpMatrix);
   }
-  if (vis.isEarthVisible_) {
+  if (!showMetric && vis.isEarthVisible_) {
     glUseProgram(atlasShaderProgram_);
-    applyMorphUniforms(atlasShaderProgram_, mvpMatrix, cameraPosition, morphFactor);
+    applyMorphUniforms(atlasShaderProgram_, mvpMatrix, cameraPosition, morphFactor, patchFactor);
     renderAtlasMesh(earthAtlasMesh_, mvpMatrix);
   }
-  if (vis.isEarthDebugVisible_) {
+  if (showMetric || vis.isEarthDebugVisible_) {
     glUseProgram(colorShaderProgram_);
-    applyMorphUniforms(colorShaderProgram_, mvpMatrix, cameraPosition, morphFactor);
+    applyMorphUniforms(colorShaderProgram_, mvpMatrix, cameraPosition, morphFactor, patchFactor);
     renderColoredMesh(earthMesh_, mvpMatrix, 0.0f);
   }
   if (vis.isIcosahedronVisible_) {
@@ -1357,9 +1627,24 @@ void MeshRenderer::renderAllMeshes(const glm::mat4& mvpMatrix, const Visibility&
   }
   if (vis.isDualMeshVisible_) {
     glUseProgram(shaderProgram_);
-    applyMorphUniforms(shaderProgram_, mvpMatrix, cameraPosition, morphFactor);
+    applyMorphUniforms(shaderProgram_, mvpMatrix, cameraPosition, morphFactor, patchFactor);
     renderMesh(dualMesh_, mvpMatrix, cDual);
   }
+  if (tilesVisible && (view.selectedTile || hovered)) {
+    glUseProgram(shaderProgram_);
+    applyMorphUniforms(shaderProgram_, mvpMatrix, cameraPosition, morphFactor, patchFactor);
+    GLint depthFunction;
+    glGetIntegerv(GL_DEPTH_FUNC, &depthFunction);
+    glDepthFunc(GL_LEQUAL);
+    if (hovered && hovered != view.selectedTile) {
+      drawTileOutline(*hovered, {1.0f, 1.0f, 1.0f});
+    }
+    if (view.selectedTile) {
+      drawTileOutline(*view.selectedTile, {1.0f, 0.72f, 0.16f});
+    }
+    glDepthFunc(depthFunction);
+  }
+  return hovered;
 }
 
 void MeshRenderer::setPerformanceMode(PerformanceMode mode) {

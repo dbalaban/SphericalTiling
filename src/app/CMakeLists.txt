@@ -11,6 +11,9 @@ target_link_libraries(spherical_tiling_demo PRIVATE
     geometric
 )
 
+add_executable(spherical_tiling_pareto projection_pareto.cpp)
+target_link_libraries(spherical_tiling_pareto PRIVATE geometric)
+
 if(SPHERICAL_TILING_BUILD_GUI)
     find_package(glfw3 REQUIRED)
 

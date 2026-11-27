@@ -6,6 +6,7 @@ set_source_files_properties(${GLAD_SRC} PROPERTIES LANGUAGE C)
 
 add_library(map_render
     src/camera.cpp
+    src/hex_patch.cpp
     src/map_renderer.cpp
     src/mesh_renderer.cpp
     src/raster_image.cpp

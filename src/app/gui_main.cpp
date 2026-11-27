@@ -9,10 +9,13 @@
 #include "backends/imgui_impl_glfw.h"
 #include "backends/imgui_impl_opengl3.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <chrono>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <stdexcept>
 
@@ -23,28 +26,41 @@ namespace {
 constexpr int kWindowWidth = 1280;
 constexpr int kWindowHeight = 720;
 constexpr const char* kGlslVersion = "#version 330";
+constexpr float kMinCameraDistance = 1.05f;
+constexpr float kCameraNearPlane = 0.025f;
+constexpr double kClickSlop = 4.0;
 
 struct AppState {
   double radius = 1.0;
-  int frequency = 3;
+  int frequency = 6;
 
   bool showEarth = true;
   bool showEarthDebug = false;
   bool showReferenceGlobe = false;
   bool showIcosahedron = false;
   bool showSubdivision = false;
-  bool showPrimal = true;
+  bool showPrimal = false;
   bool showPrimalDebug = false;
   bool showDual = true;
   bool enableMorph = true;
+  bool useLocalHexPatches = true;
   MapPerformanceMode performanceMode = MapPerformanceMode::Balanced;
+  MapTileColorMode tileColorMode = MapTileColorMode::Terrain;
 
   bool needsRebuild = true;
   bool dragging = false;
+  bool pressedOnGlobe = false;
+  bool clickPending = false;
+  double pressX = 0.0;
+  double pressY = 0.0;
+  double releaseX = 0.0;
+  double releaseY = 0.0;
   double lastMouseX = 0.0;
   double lastMouseY = 0.0;
   int framebufferWidth = kWindowWidth;
   int framebufferHeight = kWindowHeight;
+  std::optional<int> hoveredTile;
+  std::optional<int> selectedTile;
 
   Camera camera;
   std::shared_ptr<MapRenderer> renderer;
@@ -73,7 +89,13 @@ MapRenderVisibility getVisibility(const AppState& state) {
 
 void rebuildMesh(AppState& state) {
   const auto started = std::chrono::steady_clock::now();
-  state.mesh = std::make_shared<MeshConstructor>(state.radius, static_cast<uint16_t>(state.frequency));
+  if (!state.mesh || state.mesh->getFrequency() != state.frequency) {
+    state.selectedTile.reset();
+  }
+  state.hoveredTile.reset();
+  state.clickPending = false;
+  state.mesh = std::make_shared<MeshConstructor>(
+      state.radius, static_cast<uint16_t>(state.frequency));
   state.renderer->setTileMesh(state.mesh);
   const auto finished = std::chrono::steady_clock::now();
   state.lastRebuildMs = std::chrono::duration<double, std::milli>(finished - started).count();
@@ -90,7 +112,7 @@ void framebufferSizeCallback(GLFWwindow* window, int width, int height) {
   state->framebufferHeight = height;
   glViewport(0, 0, width, height);
   if (height > 0) {
-    state->camera.setPerspective(45.0f, static_cast<float>(width) / static_cast<float>(height), 0.1f, 100.0f);
+    state->camera.setPerspective(45.0f, static_cast<float>(width) / static_cast<float>(height), kCameraNearPlane, 100.0f);
   }
 }
 
@@ -103,9 +125,16 @@ void mouseButtonCallback(GLFWwindow* window, int button, int action, int mods) {
 
   ImGuiIO& io = ImGui::GetIO();
   if (action == GLFW_PRESS && !io.WantCaptureMouse) {
-    state->dragging = true;
-    glfwGetCursorPos(window, &state->lastMouseX, &state->lastMouseY);
+    state->pressedOnGlobe = true;
+    glfwGetCursorPos(window, &state->pressX, &state->pressY);
+    state->lastMouseX = state->pressX;
+    state->lastMouseY = state->pressY;
   } else if (action == GLFW_RELEASE) {
+    state->clickPending = state->pressedOnGlobe && !state->dragging && !io.WantCaptureMouse;
+    if (state->clickPending) {
+      glfwGetCursorPos(window, &state->releaseX, &state->releaseY);
+    }
+    state->pressedOnGlobe = false;
     state->dragging = false;
   }
 }
@@ -116,22 +145,35 @@ void cursorPosCallback(GLFWwindow* window, double xpos, double ypos) {
     return;
   }
 
-  if (!state->dragging) {
-    state->lastMouseX = xpos;
-    state->lastMouseY = ypos;
+  if (!state->pressedOnGlobe) {
     return;
   }
 
   ImGuiIO& io = ImGui::GetIO();
   if (io.WantCaptureMouse) {
+    state->pressedOnGlobe = false;
     state->dragging = false;
     return;
+  }
+  if (!state->dragging) {
+    const double dx = xpos - state->pressX;
+    const double dy = ypos - state->pressY;
+    const double distance = std::hypot(dx, dy);
+    if (distance <= kClickSlop) {
+      return;
+    }
+    state->lastMouseX = state->pressX + dx * kClickSlop / distance;
+    state->lastMouseY = state->pressY + dy * kClickSlop / distance;
+    state->dragging = true;
   }
 
   const double dx = xpos - state->lastMouseX;
   const double dy = ypos - state->lastMouseY;
   // Horizontal drag changes azimuth; vertical drag changes latitude.
-  state->camera.rotate(static_cast<float>(-dx) * 0.01f, static_cast<float>(dy) * 0.01f);
+  // Scale the angular rate with altitude so nearby tiles stay easy to track.
+  const float altitude = state->camera.getDistance() - 1.0f;
+  const float dragRate = 0.01f * std::min(altitude / 2.0f, 1.0f);
+  state->camera.rotate(static_cast<float>(-dx) * dragRate, static_cast<float>(dy) * dragRate);
   state->lastMouseX = xpos;
   state->lastMouseY = ypos;
 }
@@ -146,7 +188,9 @@ void scrollCallback(GLFWwindow* window, double xoffset, double yoffset) {
 
   auto* state = static_cast<AppState*>(glfwGetWindowUserPointer(window));
   if (state) {
-    state->camera.zoom(static_cast<float>(-yoffset) * 0.3f);
+    const float distance = state->camera.getDistance();
+    const float altitude = (distance - 1.0f) * std::exp(static_cast<float>(-yoffset) * 0.35f);
+    state->camera.zoom(std::clamp(1.0f + altitude, kMinCameraDistance, 20.0f) - distance);
   }
 }
 
@@ -155,13 +199,39 @@ float computeMorphFactor(const AppState& state) {
     return 0.0f;
   }
 
-  const float zoomStart = 3.6f;
-  const float zoomEnd = 1.2f;
+  const float frequency = state.mesh ? state.mesh->getFrequency() : state.frequency;
+  const float zoomStart = state.useLocalHexPatches ? 1.0f + std::min(2.6f, 48.0f / frequency) : 3.6f;
+  const float zoomEnd = state.useLocalHexPatches ? 1.0f + std::min(0.8f, 8.0f / frequency) : 1.2f;
   const float distance = state.camera.getDistance();
   float factor = (zoomStart - distance) / (zoomStart - zoomEnd);
   if (factor < 0.0f) factor = 0.0f;
   if (factor > 1.0f) factor = 1.0f;
   return factor * factor * (3.0f - 2.0f * factor);
+}
+
+std::optional<MapPickPixel> cursorPixel(GLFWwindow* window, const AppState& state) {
+  if (state.dragging || ImGui::GetIO().WantCaptureMouse ||
+      state.framebufferWidth <= 0 || state.framebufferHeight <= 0) {
+    return std::nullopt;
+  }
+  int width, height;
+  double x, y;
+  glfwGetWindowSize(window, &width, &height);
+  if (state.clickPending) {
+    x = state.releaseX;
+    y = state.releaseY;
+  } else {
+    if (!glfwGetWindowAttrib(window, GLFW_HOVERED)) {
+      return std::nullopt;
+    }
+    glfwGetCursorPos(window, &x, &y);
+  }
+  if (width <= 0 || height <= 0 || x < 0.0 || y < 0.0 || x >= width || y >= height) {
+    return std::nullopt;
+  }
+  return MapPickPixel{static_cast<int>(x * state.framebufferWidth / width),
+                      static_cast<int>(y * state.framebufferHeight / height),
+                      state.framebufferWidth, state.framebufferHeight};
 }
 
 const char* performanceModeLabel(MapPerformanceMode mode) {
@@ -234,11 +304,27 @@ void renderUi(AppState& state) {
     }
 
     ImGui::SeparatorText("Base Surface");
-    ImGui::Checkbox("Tile Earth", &state.showEarth);
-    ImGui::Checkbox("Reference Globe", &state.showReferenceGlobe);
+    int tileColorIndex = static_cast<int>(state.tileColorMode);
+    if (ImGui::Combo("Tile Colors", &tileColorIndex, "Earth\0Area / Perimeter / Median\0Area / Median\0")) {
+      state.tileColorMode = static_cast<MapTileColorMode>(tileColorIndex);
+      state.renderer->setTileColorMode(state.tileColorMode);
+    }
+    const bool showTerrain = state.tileColorMode == MapTileColorMode::Terrain;
+    if (showTerrain) {
+      ImGui::Checkbox("Tile Earth", &state.showEarth);
+      ImGui::Checkbox("Reference Globe", &state.showReferenceGlobe);
+    } else {
+      ImGui::TextColored(ImVec4(0.40f, 0.62f, 1.0f, 1.0f), "0.95 or less");
+      ImGui::SameLine();
+      ImGui::TextUnformatted("1.00 median");
+      ImGui::SameLine();
+      ImGui::TextColored(ImVec4(1.0f, 0.42f, 0.34f, 1.0f), "1.05 or more");
+    }
 
     ImGui::SeparatorText("Overlays");
-    ImGui::Checkbox("Tile Earth Debug", &state.showEarthDebug);
+    if (showTerrain) {
+      ImGui::Checkbox("Tile Earth Debug", &state.showEarthDebug);
+    }
     ImGui::Checkbox("Icosahedron", &state.showIcosahedron);
     ImGui::Checkbox("Subdivision", &state.showSubdivision);
     ImGui::Checkbox("Primal", &state.showPrimal);
@@ -247,10 +333,25 @@ void renderUi(AppState& state) {
 
     ImGui::SeparatorText("Morph");
     ImGui::Checkbox("Enable Zoom Morph", &state.enableMorph);
+    ImGui::Checkbox("Follow View With Regular Hex Patches", &state.useLocalHexPatches);
+    if (state.useLocalHexPatches && state.mesh && computeMorphFactor(state) > 0.0f) {
+      const int center = state.renderer->getHexPatchCenterCell();
+      if (center < 0) {
+        ImGui::TextUnformatted("Spherical tiles in this area");
+      } else {
+        ImGui::Text("Patch cell %d", center);
+      }
+    }
     ImGui::Text("Morph factor: %.2f", computeMorphFactor(state));
-    ImGui::Text("Camera distance: %.2f", state.camera.getDistance());
+    ImGui::Text("Camera distance: %.2f globe radii", state.camera.getDistance());
     ImGui::Text("Azimuth: %.1f deg", state.camera.getAzimuth() * 180.0f / static_cast<float>(M_PI));
     ImGui::Text("Latitude: %.1f deg", state.camera.getLatitude() * 180.0f / static_cast<float>(M_PI));
+    if (state.hoveredTile) {
+      ImGui::Text("Hover tile %d", *state.hoveredTile);
+    }
+    if (state.selectedTile) {
+      ImGui::Text("Selected tile %d", *state.selectedTile);
+    }
 
     ImGui::SeparatorText("Performance");
     ImGui::Text("Mode: %s", performanceModeLabel(state.performanceMode));
@@ -316,7 +417,7 @@ int main() {
   AppState state;
   state.renderer = std::make_shared<MapRenderer>();
   state.renderer->setPerformanceMode(state.performanceMode);
-  state.camera.setPerspective(45.0f, static_cast<float>(kWindowWidth) / static_cast<float>(kWindowHeight), 0.1f, 100.0f);
+  state.camera.setPerspective(45.0f, static_cast<float>(kWindowWidth) / static_cast<float>(kWindowHeight), kCameraNearPlane, 100.0f);
   std::string textureError;
   if (state.renderer->loadRasterImage("assets/earth/blue_marble_5400x2700_december.jpg", textureError)) {
     state.earthStatus = "Loaded assets/earth/blue_marble_5400x2700_december.jpg";
@@ -329,6 +430,9 @@ int main() {
   glfwSetMouseButtonCallback(window, mouseButtonCallback);
   glfwSetCursorPosCallback(window, cursorPosCallback);
   glfwSetScrollCallback(window, scrollCallback);
+  int framebufferWidth, framebufferHeight;
+  glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);
+  framebufferSizeCallback(window, framebufferWidth, framebufferHeight);
 
   IMGUI_CHECKVERSION();
   ImGui::CreateContext();
@@ -345,8 +449,11 @@ int main() {
     std::cerr << "Initial mesh build failed: " << ex.what() << '\n';
   }
 
+  auto lastFrameStart = std::chrono::steady_clock::now();
   while (!glfwWindowShouldClose(window)) {
     const auto frameStarted = std::chrono::steady_clock::now();
+    const double elapsedSeconds = std::chrono::duration<double>(frameStarted - lastFrameStart).count();
+    lastFrameStart = frameStarted;
     glfwPollEvents();
 
     if (state.needsRebuild) {
@@ -368,9 +475,18 @@ int main() {
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     Eigen::Matrix4f vp = state.camera.getProjectionMatrix() * state.camera.getViewMatrix();
+    vp.leftCols<3>() /= static_cast<float>(state.mesh->getRadius());
     glm::mat4 glmVp;
     std::memcpy(&glmVp[0][0], vp.data(), 16 * sizeof(float));
-    state.renderer->render(MapViewState{glmVp, state.camera.getEyePosition(), computeMorphFactor(state)}, getVisibility(state));
+    const auto pixel = cursorPixel(window, state);
+    state.hoveredTile = state.renderer->render(
+        MapViewState{glmVp, state.camera.getEyePosition(), computeMorphFactor(state),
+                     state.useLocalHexPatches, std::min(elapsedSeconds, 0.05), state.selectedTile},
+        getVisibility(state), pixel);
+    if (state.clickPending && pixel) {
+      state.selectedTile = state.hoveredTile;
+    }
+    state.clickPending = false;
 
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
     glfwSwapBuffers(window);
@@ -382,6 +498,7 @@ int main() {
   ImGui_ImplOpenGL3_Shutdown();
   ImGui_ImplGlfw_Shutdown();
   ImGui::DestroyContext();
+  state.renderer.reset();
   glfwDestroyWindow(window);
   glfwTerminate();
   return 0;

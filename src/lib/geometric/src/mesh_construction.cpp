@@ -42,16 +42,82 @@ inline Key quantize_unit(const Eigen::Vector3d& u) {
   };
 };
 
-MeshConstructor::MeshConstructor(double R, uint16_t q) : _radius(R), _frequency(q) {
+namespace {
+
+double equalAreaWeightFor(GlobeProjection projection) {
+  switch (projection) {
+    case GlobeProjection::Radial:
+      return 0.0;
+    case GlobeProjection::IcosahedralEqualArea:
+      return 1.0;
+    case GlobeProjection::AreaLimitedBlend:
+      // Best 95th-percentile edge ratio in the q=64 sweep under a 1.05 area ratio.
+      return 0.935;
+  }
+  throw std::invalid_argument("Unknown globe projection");
+}
+
+double solidAngle(const Vertex& a, const Vertex& b, const Vertex& c) {
+  return 2.0 * std::atan2(std::abs(a.dot(b.cross(c))), 1.0 + a.dot(b) + b.dot(c) + c.dot(a));
+}
+
+// Invert the equal-area face mapping in two steps. First match the area swept
+// along the sector edge, then match the area fraction along its radial line.
+Vertex projectEqualArea(const Eigen::Vector3d& weights, const Eigen::Matrix3d& corners,
+                        const Vertex& center) {
+  Eigen::Index opposite;
+  const double radialFraction = 1.0 - 3.0 * weights.minCoeff(&opposite);
+  if (radialFraction <= 0.0) {
+    return center;
+  }
+
+  const int first = (opposite + 1) % 3;
+  const int last = (opposite + 2) % 3;
+  const Vertex a = corners.col(first);
+  const Vertex b = corners.col(last);
+  const double edgeFraction = (weights[last] - weights[opposite]) / radialFraction;
+  const double targetArea = edgeFraction * solidAngle(center, a, b);
+  double low = 0.0;
+  double high = 1.0;
+  for (int i = 0; i < 42; ++i) {
+    const double mid = (low + high) * 0.5;
+    const Vertex candidate = ((1.0 - mid) * a + mid * b).normalized();
+    if (solidAngle(center, a, candidate) < targetArea) {
+      low = mid;
+    } else {
+      high = mid;
+    }
+  }
+
+  const double t = (low + high) * 0.5;
+  const Vertex edge = ((1.0 - t) * a + t * b).normalized();
+  // Planar sector area scales with radius squared. Spherical sector area
+  // at a fixed azimuth scales with 1 - cos(angle).
+  const double edgeHalfSine = 0.5 * (edge - center).norm();
+  const double angle = 2.0 * std::asin(radialFraction * edgeHalfSine);
+  const Vertex tangent = (edge - center.dot(edge) * center).normalized();
+  return std::cos(angle) * center + std::sin(angle) * tangent;
+}
+
+} // namespace
+
+MeshConstructor::MeshConstructor(double R, uint16_t q, GlobeProjection projection)
+    : MeshConstructor(R, q, equalAreaWeightFor(projection)) {}
+
+MeshConstructor::MeshConstructor(double R, uint16_t q, double equalAreaWeight)
+    : _radius(R), _frequency(q) {
   if (!std::isfinite(_radius) || _radius <= 0.0) {
     throw std::invalid_argument("MeshConstructor requires radius > 0");
   }
   if (_frequency == 0) {
     throw std::invalid_argument("MeshConstructor requires frequency > 0");
   }
+  if (!(equalAreaWeight >= 0.0 && equalAreaWeight <= 1.0)) {
+    throw std::invalid_argument("Equal-area projection weight must be in [0, 1]");
+  }
 
   generateIcosahedron();
-  subdivideIcosahedron();
+  subdivideIcosahedron(equalAreaWeight);
   projectSubdivisions();
   constructDualCells();
 }
@@ -132,7 +198,7 @@ void MeshConstructor::generateIcosahedron() {
   getEdgesFromFaces(faces, edges);
 }
 
-void MeshConstructor::subdivideIcosahedron() {
+void MeshConstructor::subdivideIcosahedron(double equalAreaWeight) {
   // expected number of vertices after subdivision
   const int nVertices = 10 * _frequency * _frequency + 2;
   // expected number of faces after subdivision
@@ -145,6 +211,11 @@ void MeshConstructor::subdivideIcosahedron() {
   indexOf.reserve(size_t(nVertices * 1.1));
 
   Vertices& V = _subdivided.vertices;
+  Vertices& projected = _primal.vertices;
+  const bool equalArea = equalAreaWeight > 0.0;
+  if (equalArea) {
+    projected.resize(3, nVertices);
+  }
   Faces& F = _subdivided.faces;
   V.resize(3, nVertices);
   F.reserve(nFaces);
@@ -156,6 +227,9 @@ void MeshConstructor::subdivideIcosahedron() {
     const Eigen::Vector3d& v0 = _icosahedron.vertices.col(face[0]);
     const Eigen::Vector3d& v1 = _icosahedron.vertices.col(face[1]);
     const Eigen::Vector3d& v2 = _icosahedron.vertices.col(face[2]);
+    Eigen::Matrix3d corners;
+    corners << v0 / _radius, v1 / _radius, v2 / _radius;
+    const Vertex center = corners.rowwise().sum().normalized();
 
     // Create a grid of vertices on the triangle using barycentric coordinates
     std::vector<std::vector<int>> grid(_frequency + 1);
@@ -178,6 +252,15 @@ void MeshConstructor::subdivideIcosahedron() {
         } else {
           idx = col;
           V.col(idx) = pos;
+          if (equalArea) {
+            const Vertex equalAreaSite = projectEqualArea({u, v, w}, corners, center);
+            if (equalAreaWeight == 1.0) {
+              projected.col(idx) = _radius * equalAreaSite;
+            } else {
+              const Vertex blended = (1.0 - equalAreaWeight) * pos.normalized() + equalAreaWeight * equalAreaSite;
+              projected.col(idx) = _radius * blended.normalized();
+            }
+          }
           ++col;
           indexOf[key] = idx;
         }
@@ -239,7 +322,9 @@ void MeshConstructor::projectSubdivisions() {
   Edges& E = _primal.edges;
   Faces& F = _primal.faces;
 
-  V = _subdivided.vertices.colwise().normalized() * _radius;
+  if (V.cols() == 0) {
+    V = _subdivided.vertices.colwise().normalized() * _radius;
+  }
 
   // Treat Faces as an inverted list vertexID->neighbors
   F.resize(V.cols());

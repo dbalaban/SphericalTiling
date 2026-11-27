@@ -40,9 +40,16 @@ struct Mesh {
   Faces faces;       // polygon loops; primal mesh stores neighbor rings per vertex
 };
 
+enum class GlobeProjection {
+  Radial,
+  IcosahedralEqualArea,
+  AreaLimitedBlend,
+};
+
 class MeshConstructor {
 public:
-  MeshConstructor(double R, uint16_t q);
+  MeshConstructor(double R, uint16_t q, GlobeProjection projection = GlobeProjection::IcosahedralEqualArea);
+  MeshConstructor(double R, uint16_t q, double equalAreaWeight);
   ~MeshConstructor() = default;
 
   const Mesh& getIcosahedron() const {
@@ -81,7 +88,7 @@ private:
   void getEdgesFromFaces(const Faces& faces, Edges& edges);
   void sortFaceVertices(Faces& faces, const Vertices& V, const Vertices& Origin);
   void generateIcosahedron();
-  void subdivideIcosahedron();
+  void subdivideIcosahedron(double equalAreaWeight);
   void projectSubdivisions();
   void constructDualCells();
 };
