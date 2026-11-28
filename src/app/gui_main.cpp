@@ -1,514 +1,505 @@
 #include "camera.h"
-#include "mesh_renderer.h"
-#include "goldberg_subdivision.h"
-#include "tile_graph.h"
-#include "dual_construction.h"
-#include "optimization.h"
+#include "map_renderer.h"
+#include "mesh_construction.h"
 
 #include <glad/gl.h>
 #include <GLFW/glfw3.h>
-#include <imgui.h>
-#include <imgui_impl_glfw.h>
-#include <imgui_impl_opengl3.h>
 
+#include "imgui.h"
+#include "backends/imgui_impl_glfw.h"
+#include "backends/imgui_impl_opengl3.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <chrono>
 #include <iostream>
 #include <memory>
+#include <optional>
+#include <string>
 #include <stdexcept>
-#include <exception>
-#include <csignal>
-#include <cstdlib>
-#include <cstdio>
-#include <unistd.h>
-
-#ifdef __GNUC__
-#include <execinfo.h>
-#include <cxxabi.h>
-#include <dlfcn.h>
-#endif
 
 using namespace spherical_tiling;
 
-// Stack trace utility for debugging
-void printStackTrace() {
-#ifdef __GNUC__
-    std::cerr << "\n=== Stack Trace ===" << std::endl;
-    std::cerr.flush();
-    
-    void* array[50];
-    int size = backtrace(array, 50);
-    char** messages = backtrace_symbols(array, size);
-    
-    if (messages == nullptr) {
-        std::cerr << "Failed to get backtrace symbols" << std::endl;
-        std::cerr.flush();
-        return;
-    }
-    
-    for (int i = 0; i < size; ++i) {
-        Dl_info info;
-        if (dladdr(array[i], &info) && info.dli_sname) {
-            char* demangled = nullptr;
-            int status = -1;
-            demangled = abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &status);
-            std::cerr << "  [" << i << "] " 
-                      << (status == 0 ? demangled : info.dli_sname) 
-                      << " + " << (void*)((char*)array[i] - (char*)info.dli_saddr)
-                      << std::endl;
-            free(demangled);
-        } else {
-            std::cerr << "  [" << i << "] " << messages[i] << std::endl;
-        }
-        std::cerr.flush();
-    }
-    std::cerr << "===================" << std::endl;
-    std::cerr.flush();
-    free(messages);
-#else
-    std::cerr << "Stack trace not available on this platform" << std::endl;
-    std::cerr.flush();
-#endif
-}
+namespace {
 
-// Signal handler for segmentation faults
-void signalHandler(int signal) {
-    // Flush all output buffers immediately
-    std::cerr.flush();
-    std::cout.flush();
-    
-    std::cerr << "\n!!! SEGMENTATION FAULT DETECTED !!!" << std::endl;
-    std::cerr << "Signal: " << signal << " (SIGSEGV)" << std::endl;
-    std::cerr << "This indicates a memory access violation." << std::endl;
-    
-    printStackTrace();
-    
-    // Flush again before exiting
-    std::cerr.flush();
-    
-    // Use _exit() instead of exit() to bypass cleanup that might cause issues
-    _exit(signal);
-}
+constexpr int kWindowWidth = 1280;
+constexpr int kWindowHeight = 720;
+constexpr const char* kGlslVersion = "#version 330";
+constexpr float kMinCameraDistance = 1.05f;
+constexpr float kCameraNearPlane = 0.025f;
+constexpr double kClickSlop = 4.0;
 
-// Application state
 struct AppState {
-    // Sphere parameters
-    double radius = 1.0;
-    int frequency = 3;
-    WeightFunction weightFunc = WeightFunction::F1;
-    bool runOptimization = true;
-    
-    // Mesh data
-    std::vector<Eigen::Vector3d> primalVertices;
-    std::vector<Eigen::Vector3i> primalFaces;
-    std::unique_ptr<TileGraph> graph;
-    
-    // Display options
-    bool showPrimal = true;
-    bool showDual = true;
-    bool showTriangles = false;
-    
-    // UI state
-    bool showCreateDialog = false;
-    bool needsRebuild = true;
+  double radius = 1.0;
+  int frequency = 6;
+
+  bool showEarth = true;
+  bool showEarthDebug = false;
+  bool showReferenceGlobe = false;
+  bool showIcosahedron = false;
+  bool showSubdivision = false;
+  bool showPrimal = false;
+  bool showPrimalDebug = false;
+  bool showDual = true;
+  bool enableMorph = true;
+  bool useLocalHexPatches = true;
+  MapPerformanceMode performanceMode = MapPerformanceMode::Balanced;
+  MapTileColorMode tileColorMode = MapTileColorMode::Terrain;
+
+  bool needsRebuild = true;
+  bool dragging = false;
+  bool pressedOnGlobe = false;
+  bool clickPending = false;
+  double pressX = 0.0;
+  double pressY = 0.0;
+  double releaseX = 0.0;
+  double releaseY = 0.0;
+  double lastMouseX = 0.0;
+  double lastMouseY = 0.0;
+  int framebufferWidth = kWindowWidth;
+  int framebufferHeight = kWindowHeight;
+  std::optional<int> hoveredTile;
+  std::optional<int> selectedTile;
+
+  Camera camera;
+  std::shared_ptr<MapRenderer> renderer;
+  std::shared_ptr<MeshConstructor> mesh;
+  std::string earthStatus;
+  double lastRebuildMs = 0.0;
+  double frameTimeMs = 0.0;
 };
 
-// Camera and rendering
-Camera camera;
-MeshRenderer* renderer = nullptr; // Delayed initialization after OpenGL setup
-AppState appState;
+void glfwErrorCallback(int error, const char* description) {
+  std::cerr << "[GLFW Error " << error << "]: " << description << '\n';
+}
 
-// Mouse state for camera control
-double lastMouseX = 0.0;
-double lastMouseY = 0.0;
-bool mousePressed = false;
+MapRenderVisibility getVisibility(const AppState& state) {
+  return MapRenderVisibility{
+    state.showEarth,
+    state.showEarthDebug,
+    state.showReferenceGlobe,
+    state.showIcosahedron,
+    state.showSubdivision,
+    state.showPrimal,
+    state.showPrimalDebug,
+    state.showDual,
+  };
+}
 
-void buildSphere() {
-    try {
-        // Generate icosahedron
-        appState.primalVertices = generateIcosahedron(appState.radius);
-        auto icoFaces = generateIcosahedronFaces();
-        
-        // Perform Goldberg subdivision
-        auto subdivision = goldbergSubdivision(appState.primalVertices, icoFaces, 
-                                               appState.frequency, appState.radius);
-        appState.primalVertices = subdivision.vertices;
-        appState.primalFaces = subdivision.faces;
-        
-        // Build tile graph
-        appState.graph = std::make_unique<TileGraph>();
-        appState.graph->buildFromTriangulation(subdivision.vertices, subdivision.faces, 
-                                               appState.radius);
-        
-        // Construct dual cells
-        constructDualCells(*appState.graph, appState.radius);
-        
-        // Optimize if requested
-        if (appState.runOptimization) {
-            int maxIter = (appState.frequency <= 2) ? 50 : 100;
-            optimizeTileGraph(*appState.graph, appState.radius, appState.weightFunc, maxIter, true);
-            constructDualCells(*appState.graph, appState.radius);
-        }
-        
-        // Update renderer
-        // Primal mesh now shows the adjacency graph (TileGraph edges) in red
-        renderer->setPrimalMesh(*appState.graph, appState.radius);
-        renderer->setDualMesh(*appState.graph, appState.radius);
-        // Triangular mesh shows the subdivision face edges in green
-        renderer->setTriangleMesh(appState.primalVertices, appState.primalFaces);
-        
-        appState.needsRebuild = false;
-        
-        std::cout << "Built sphere: frequency=" << appState.frequency 
-                  << ", vertices=" << appState.primalVertices.size()
-                  << ", faces=" << appState.primalFaces.size() << std::endl;
-    } catch (const std::exception& e) {
-        std::cerr << "ERROR in buildSphere(): " << e.what() << std::endl;
-        printStackTrace();
-        appState.needsRebuild = false; // Prevent infinite rebuild loop
-    } catch (...) {
-        std::cerr << "UNKNOWN ERROR in buildSphere()" << std::endl;
-        printStackTrace();
-        appState.needsRebuild = false; // Prevent infinite rebuild loop
-    }
+void rebuildMesh(AppState& state) {
+  const auto started = std::chrono::steady_clock::now();
+  if (!state.mesh || state.mesh->getFrequency() != state.frequency) {
+    state.selectedTile.reset();
+  }
+  state.hoveredTile.reset();
+  state.clickPending = false;
+  state.mesh = std::make_shared<MeshConstructor>(
+      state.radius, static_cast<uint16_t>(state.frequency));
+  state.renderer->setTileMesh(state.mesh);
+  const auto finished = std::chrono::steady_clock::now();
+  state.lastRebuildMs = std::chrono::duration<double, std::milli>(finished - started).count();
+  state.needsRebuild = false;
+}
+
+void framebufferSizeCallback(GLFWwindow* window, int width, int height) {
+  auto* state = static_cast<AppState*>(glfwGetWindowUserPointer(window));
+  if (!state) {
+    return;
+  }
+
+  state->framebufferWidth = width;
+  state->framebufferHeight = height;
+  glViewport(0, 0, width, height);
+  if (height > 0) {
+    state->camera.setPerspective(45.0f, static_cast<float>(width) / static_cast<float>(height), kCameraNearPlane, 100.0f);
+  }
 }
 
 void mouseButtonCallback(GLFWwindow* window, int button, int action, int mods) {
-    (void)mods; // Unused parameter
-    if (button == GLFW_MOUSE_BUTTON_LEFT) {
-        if (action == GLFW_PRESS) {
-            // Check if ImGui wants to capture the mouse
-            ImGuiIO& io = ImGui::GetIO();
-            if (!io.WantCaptureMouse) {
-                mousePressed = true;
-                glfwGetCursorPos(window, &lastMouseX, &lastMouseY);
-            }
-        } else if (action == GLFW_RELEASE) {
-            mousePressed = false;
-        }
+  (void)mods;
+  auto* state = static_cast<AppState*>(glfwGetWindowUserPointer(window));
+  if (!state || button != GLFW_MOUSE_BUTTON_LEFT) {
+    return;
+  }
+
+  ImGuiIO& io = ImGui::GetIO();
+  if (action == GLFW_PRESS && !io.WantCaptureMouse) {
+    state->pressedOnGlobe = true;
+    glfwGetCursorPos(window, &state->pressX, &state->pressY);
+    state->lastMouseX = state->pressX;
+    state->lastMouseY = state->pressY;
+  } else if (action == GLFW_RELEASE) {
+    state->clickPending = state->pressedOnGlobe && !state->dragging && !io.WantCaptureMouse;
+    if (state->clickPending) {
+      glfwGetCursorPos(window, &state->releaseX, &state->releaseY);
     }
+    state->pressedOnGlobe = false;
+    state->dragging = false;
+  }
 }
 
 void cursorPosCallback(GLFWwindow* window, double xpos, double ypos) {
-    (void)window; // Unused parameter
-    if (mousePressed) {
-        double deltaX = xpos - lastMouseX;
-        double deltaY = ypos - lastMouseY;
-        
-        camera.rotate(deltaX * 0.01f, -deltaY * 0.01f);
-        
-        lastMouseX = xpos;
-        lastMouseY = ypos;
+  auto* state = static_cast<AppState*>(glfwGetWindowUserPointer(window));
+  if (!state) {
+    return;
+  }
+
+  if (!state->pressedOnGlobe) {
+    return;
+  }
+
+  ImGuiIO& io = ImGui::GetIO();
+  if (io.WantCaptureMouse) {
+    state->pressedOnGlobe = false;
+    state->dragging = false;
+    return;
+  }
+  if (!state->dragging) {
+    const double dx = xpos - state->pressX;
+    const double dy = ypos - state->pressY;
+    const double distance = std::hypot(dx, dy);
+    if (distance <= kClickSlop) {
+      return;
     }
+    state->lastMouseX = state->pressX + dx * kClickSlop / distance;
+    state->lastMouseY = state->pressY + dy * kClickSlop / distance;
+    state->dragging = true;
+  }
+
+  const double dx = xpos - state->lastMouseX;
+  const double dy = ypos - state->lastMouseY;
+  // Horizontal drag changes azimuth; vertical drag changes latitude.
+  // Scale the angular rate with altitude so nearby tiles stay easy to track.
+  const float altitude = state->camera.getDistance() - 1.0f;
+  const float dragRate = 0.01f * std::min(altitude / 2.0f, 1.0f);
+  state->camera.rotate(static_cast<float>(-dx) * dragRate, static_cast<float>(dy) * dragRate);
+  state->lastMouseX = xpos;
+  state->lastMouseY = ypos;
 }
 
 void scrollCallback(GLFWwindow* window, double xoffset, double yoffset) {
-    (void)window;  // Unused parameter
-    (void)xoffset; // Unused parameter
-    ImGuiIO& io = ImGui::GetIO();
-    if (!io.WantCaptureMouse) {
-        camera.zoom(-yoffset * 0.3f);
-    }
+  (void)window;
+  (void)xoffset;
+  ImGuiIO& io = ImGui::GetIO();
+  if (io.WantCaptureMouse) {
+    return;
+  }
+
+  auto* state = static_cast<AppState*>(glfwGetWindowUserPointer(window));
+  if (state) {
+    const float distance = state->camera.getDistance();
+    const float altitude = (distance - 1.0f) * std::exp(static_cast<float>(-yoffset) * 0.35f);
+    state->camera.zoom(std::clamp(1.0f + altitude, kMinCameraDistance, 20.0f) - distance);
+  }
 }
 
-void renderUI() {
-    // Main menu bar
-    if (ImGui::BeginMainMenuBar()) {
-        if (ImGui::BeginMenu("Sphere")) {
-            if (ImGui::MenuItem("Create New Sphere")) {
-                appState.showCreateDialog = true;
-            }
-            ImGui::Separator();
-            if (ImGui::MenuItem("Reset Camera")) {
-                camera.reset();
-            }
-            ImGui::Separator();
-            if (ImGui::MenuItem("Exit")) {
-                glfwSetWindowShouldClose(glfwGetCurrentContext(), GLFW_TRUE);
-            }
-            ImGui::EndMenu();
-        }
-        ImGui::EndMainMenuBar();
-    }
-    
-    // Display options panel
-    ImGui::SetNextWindowPos(ImVec2(10, 30), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(250, 150), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Display Options");
-    
-    ImGui::Text("Mesh Visibility:");
-    ImGui::Checkbox("Show Primal (Red)", &appState.showPrimal);
-    ImGui::Checkbox("Show Dual (Black)", &appState.showDual);
-    ImGui::Checkbox("Show Triangles (Green)", &appState.showTriangles);
-    
-    ImGui::Separator();
-    ImGui::Text("Camera:");
-    ImGui::Text("  Distance: %.2f", camera.getDistance());
-    ImGui::Text("  Yaw: %.1f°", camera.getYaw() * 180.0f / M_PI);
-    ImGui::Text("  Pitch: %.1f°", camera.getPitch() * 180.0f / M_PI);
-    
-    if (ImGui::Button("Reset Camera")) {
-        camera.reset();
-    }
-    
-    ImGui::End();
-    
-    // Sphere info panel
-    ImGui::SetNextWindowPos(ImVec2(10, 190), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(250, 150), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Sphere Info");
-    
-    ImGui::Text("Parameters:");
-    ImGui::Text("  Frequency: %d", appState.frequency);
-    ImGui::Text("  Radius: %.2f", appState.radius);
-    ImGui::Text("  Optimization: %s", appState.runOptimization ? "Yes" : "No");
-    
-    if (appState.graph) {
-        ImGui::Separator();
-        ImGui::Text("Statistics:");
-        ImGui::Text("  Primal vertices: %zu", appState.primalVertices.size());
-        ImGui::Text("  Primal faces: %zu", appState.primalFaces.size());
-        ImGui::Text("  Dual nodes: %zu", appState.graph->numNodes());
-    }
-    
-    ImGui::End();
-    
-    // Create sphere dialog
-    if (appState.showCreateDialog) {
-        ImGui::SetNextWindowPos(ImVec2(400, 200), ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSize(ImVec2(400, 300), ImGuiCond_FirstUseEver);
-        ImGui::Begin("Create New Sphere", &appState.showCreateDialog);
-        
-        static int newFrequency = 3;
-        static int weightFuncIndex = 0;
-        static bool newRunOpt = true;
-        
-        ImGui::Text("Sphere Parameters:");
-        ImGui::Separator();
-        
-        ImGui::InputInt("Q-Frequency", &newFrequency);
-        // Clamp to reasonable range
-        if (newFrequency < 1) newFrequency = 1;
-        if (newFrequency > 20) newFrequency = 20;
-        ImGui::Text("Expected dual cells: %d", 10 * newFrequency * newFrequency + 2);
-        
-        ImGui::Separator();
-        ImGui::Checkbox("Run Optimization", &newRunOpt);
-        
-        if (newRunOpt) {
-            const char* weightFuncs[] = {
-                "f1: 2|lat|/π (angles at poles)",
-                "f2: 1-f1 (area at poles)",
-                "f3: cos²(lat) (area at poles)",
-                "f4: sin²(lat) (angles at poles)",
-                "f5: 1 (pure area)",
-                "f6: 0 (pure angle)"
-            };
-            ImGui::Combo("Weight Function", &weightFuncIndex, weightFuncs, 6);
-        }
-        
-        ImGui::Separator();
-        
-        if (ImGui::Button("Create", ImVec2(120, 0))) {
-            appState.frequency = newFrequency;
-            appState.weightFunc = static_cast<WeightFunction>(weightFuncIndex);
-            appState.runOptimization = newRunOpt;
-            appState.needsRebuild = true;
-            appState.showCreateDialog = false;
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(120, 0))) {
-            appState.showCreateDialog = false;
-        }
-        
-        ImGui::End();
-    }
+float computeMorphFactor(const AppState& state) {
+  if (!state.enableMorph) {
+    return 0.0f;
+  }
+
+  const float frequency = state.mesh ? state.mesh->getFrequency() : state.frequency;
+  const float zoomStart = state.useLocalHexPatches ? 1.0f + std::min(2.6f, 48.0f / frequency) : 3.6f;
+  const float zoomEnd = state.useLocalHexPatches ? 1.0f + std::min(0.8f, 8.0f / frequency) : 1.2f;
+  const float distance = state.camera.getDistance();
+  float factor = (zoomStart - distance) / (zoomStart - zoomEnd);
+  if (factor < 0.0f) factor = 0.0f;
+  if (factor > 1.0f) factor = 1.0f;
+  return factor * factor * (3.0f - 2.0f * factor);
 }
+
+std::optional<MapPickPixel> cursorPixel(GLFWwindow* window, const AppState& state) {
+  if (state.dragging || ImGui::GetIO().WantCaptureMouse ||
+      state.framebufferWidth <= 0 || state.framebufferHeight <= 0) {
+    return std::nullopt;
+  }
+  int width, height;
+  double x, y;
+  glfwGetWindowSize(window, &width, &height);
+  if (state.clickPending) {
+    x = state.releaseX;
+    y = state.releaseY;
+  } else {
+    if (!glfwGetWindowAttrib(window, GLFW_HOVERED)) {
+      return std::nullopt;
+    }
+    glfwGetCursorPos(window, &x, &y);
+  }
+  if (width <= 0 || height <= 0 || x < 0.0 || y < 0.0 || x >= width || y >= height) {
+    return std::nullopt;
+  }
+  return MapPickPixel{static_cast<int>(x * state.framebufferWidth / width),
+                      static_cast<int>(y * state.framebufferHeight / height),
+                      state.framebufferWidth, state.framebufferHeight};
+}
+
+const char* performanceModeLabel(MapPerformanceMode mode) {
+  switch (mode) {
+    case MapPerformanceMode::Quality:
+      return "Quality";
+    case MapPerformanceMode::Balanced:
+      return "Balanced";
+    case MapPerformanceMode::Performance:
+      return "Performance";
+  }
+  return "Balanced";
+}
+
+void applyPerformanceDefaults(AppState& state) {
+  if (state.frequency <= 32) {
+    return;
+  }
+
+  if (state.performanceMode != MapPerformanceMode::Quality) {
+    state.showEarthDebug = false;
+    state.showReferenceGlobe = false;
+    state.showIcosahedron = false;
+    state.showSubdivision = false;
+    state.showPrimalDebug = false;
+  }
+  if (state.performanceMode == MapPerformanceMode::Performance) {
+    state.showPrimal = false;
+    state.showDual = false;
+  }
+}
+
+void renderUi(AppState& state) {
+  static const double minRadius = 0.25;
+  static const double maxRadius = 5.0;
+  static int maxSliderFrequency = 64;
+
+  ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowSize(ImVec2(360, 500), ImGuiCond_FirstUseEver);
+  if (ImGui::Begin("Spherical Tiling")) {
+    ImGui::Text("Polygon-first Earth viewer");
+    ImGui::Separator();
+
+    bool rebuildRequested = false;
+    rebuildRequested |= ImGui::SliderInt("Frequency (q)", &state.frequency, 1, maxSliderFrequency);
+    rebuildRequested |= ImGui::InputInt("Manual q", &state.frequency);
+    if (state.frequency < 1) state.frequency = 1;
+    if (state.frequency > 128) state.frequency = 128;
+    rebuildRequested |= ImGui::SliderScalar("Radius", ImGuiDataType_Double, &state.radius, &minRadius, &maxRadius, "%.2f");
+    int modeIndex = static_cast<int>(state.performanceMode);
+    if (ImGui::Combo("Render Mode", &modeIndex, "Quality\0Balanced\0Performance\0")) {
+      state.performanceMode = static_cast<MapPerformanceMode>(modeIndex);
+      state.renderer->setPerformanceMode(state.performanceMode);
+      applyPerformanceDefaults(state);
+    }
+
+    if (ImGui::Button("Rebuild")) {
+      state.needsRebuild = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Reset Camera")) {
+      state.camera.reset();
+    }
+
+    if (rebuildRequested) {
+      ImGui::TextUnformatted("Press Rebuild to apply mesh changes");
+    }
+    if (state.frequency > 64) {
+      ImGui::TextWrapped("High-q warning: values above 64 are available for testing, but overlays and rebuild times will become expensive even on the GPU path.");
+    }
+
+    ImGui::SeparatorText("Base Surface");
+    int tileColorIndex = static_cast<int>(state.tileColorMode);
+    if (ImGui::Combo("Tile Colors", &tileColorIndex, "Earth\0Area / Perimeter / Median\0Area / Median\0")) {
+      state.tileColorMode = static_cast<MapTileColorMode>(tileColorIndex);
+      state.renderer->setTileColorMode(state.tileColorMode);
+    }
+    const bool showTerrain = state.tileColorMode == MapTileColorMode::Terrain;
+    if (showTerrain) {
+      ImGui::Checkbox("Tile Earth", &state.showEarth);
+      ImGui::Checkbox("Reference Globe", &state.showReferenceGlobe);
+    } else {
+      ImGui::TextColored(ImVec4(0.40f, 0.62f, 1.0f, 1.0f), "0.95 or less");
+      ImGui::SameLine();
+      ImGui::TextUnformatted("1.00 median");
+      ImGui::SameLine();
+      ImGui::TextColored(ImVec4(1.0f, 0.42f, 0.34f, 1.0f), "1.05 or more");
+    }
+
+    ImGui::SeparatorText("Overlays");
+    if (showTerrain) {
+      ImGui::Checkbox("Tile Earth Debug", &state.showEarthDebug);
+    }
+    ImGui::Checkbox("Icosahedron", &state.showIcosahedron);
+    ImGui::Checkbox("Subdivision", &state.showSubdivision);
+    ImGui::Checkbox("Primal", &state.showPrimal);
+    ImGui::Checkbox("Primal Debug", &state.showPrimalDebug);
+    ImGui::Checkbox("Dual Outline", &state.showDual);
+
+    ImGui::SeparatorText("Morph");
+    ImGui::Checkbox("Enable Zoom Morph", &state.enableMorph);
+    ImGui::Checkbox("Follow View With Regular Hex Patches", &state.useLocalHexPatches);
+    if (state.useLocalHexPatches && state.mesh && computeMorphFactor(state) > 0.0f) {
+      const int center = state.renderer->getHexPatchCenterCell();
+      if (center < 0) {
+        ImGui::TextUnformatted("Spherical tiles in this area");
+      } else {
+        ImGui::Text("Patch cell %d", center);
+      }
+    }
+    ImGui::Text("Morph factor: %.2f", computeMorphFactor(state));
+    ImGui::Text("Camera distance: %.2f globe radii", state.camera.getDistance());
+    ImGui::Text("Azimuth: %.1f deg", state.camera.getAzimuth() * 180.0f / static_cast<float>(M_PI));
+    ImGui::Text("Latitude: %.1f deg", state.camera.getLatitude() * 180.0f / static_cast<float>(M_PI));
+    if (state.hoveredTile) {
+      ImGui::Text("Hover tile %d", *state.hoveredTile);
+    }
+    if (state.selectedTile) {
+      ImGui::Text("Selected tile %d", *state.selectedTile);
+    }
+
+    ImGui::SeparatorText("Performance");
+    ImGui::Text("Mode: %s", performanceModeLabel(state.performanceMode));
+    ImGui::Text("Bake samples/axis: %d", state.renderer->getRasterBakeSamplesPerAxis());
+    ImGui::Text("Last rebuild: %.1f ms", state.lastRebuildMs);
+    ImGui::Text("Frame time: %.2f ms (%.1f FPS)", state.frameTimeMs, state.frameTimeMs > 0.0 ? 1000.0 / state.frameTimeMs : 0.0);
+
+    if (state.mesh) {
+      const Mesh& subdivided = state.mesh->getSubdividedMesh();
+      const Mesh& dual = state.mesh->getDualMesh();
+      const DualTopologyReport& report = state.renderer->getTopologyReport();
+      ImGui::SeparatorText("Counts");
+      ImGui::Text("Subdivided vertices: %ld", static_cast<long>(subdivided.vertices.cols()));
+      ImGui::Text("Subdivided faces:    %ld", static_cast<long>(subdivided.faces.size()));
+      ImGui::Text("Dual faces:          %ld", static_cast<long>(dual.faces.size()));
+      ImGui::Text("Pentagons:           %ld", static_cast<long>(report.pentagons));
+      ImGui::Text("Hexagons:            %ld", static_cast<long>(report.hexagons));
+      ImGui::Text("Topology:            %s", report.valid ? "valid" : "invalid");
+      if (!report.valid && !report.errors.empty()) {
+        ImGui::TextWrapped("%s", report.errors.front().c_str());
+      }
+    }
+
+    ImGui::SeparatorText("Earth Raster");
+    ImGui::TextWrapped("%s", state.earthStatus.c_str());
+  }
+  ImGui::End();
+}
+
+} // namespace
 
 int main() {
-    // Install signal handlers for crashes
-    std::signal(SIGSEGV, signalHandler);
-    std::signal(SIGABRT, signalHandler);
-    
-    // Set stderr to unbuffered for immediate crash report output
-    std::setvbuf(stderr, nullptr, _IONBF, 0);
-    
-    std::cerr << "Spherical Tiling GUI starting..." << std::endl;
-    std::cerr << "Signal handlers installed (SIGSEGV, SIGABRT)" << std::endl;
-    
-    try {
-        // Initialize GLFW
-        if (!glfwInit()) {
-            std::cerr << "Failed to initialize GLFW" << std::endl;
-            return -1;
-        }
-        
-        // Set OpenGL version (3.3 Core)
-        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
-        glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-        
+  glfwSetErrorCallback(glfwErrorCallback);
+  if (!glfwInit()) {
+    std::cerr << "Failed to initialize GLFW\n";
+    return 1;
+  }
+
+  glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+  glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+  glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
 #ifdef __APPLE__
-        glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
+  glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
 #endif
-        
-        // Create window
-        GLFWwindow* window = glfwCreateWindow(1280, 720, "Spherical Tiling - GUI Viewer", nullptr, nullptr);
-        if (!window) {
-            std::cerr << "Failed to create GLFW window" << std::endl;
-            glfwTerminate();
-            return -1;
-        }
-        
-        glfwMakeContextCurrent(window);
-        glfwSwapInterval(1); // Enable vsync
-        
-        // Set callbacks
-        glfwSetMouseButtonCallback(window, mouseButtonCallback);
-        glfwSetCursorPosCallback(window, cursorPosCallback);
-        glfwSetScrollCallback(window, scrollCallback);
-        
-        // Initialize GLAD
-        if (!gladLoadGL(glfwGetProcAddress)) {
-            std::cerr << "Failed to initialize GLAD" << std::endl;
-            glfwDestroyWindow(window);
-            glfwTerminate();
-            return -1;
-        }
-        
-        // Setup ImGui
-        IMGUI_CHECKVERSION();
-        ImGui::CreateContext();
-        if (!ImGui::GetCurrentContext()) {
-            std::cerr << "Failed to create ImGui context" << std::endl;
-            glfwDestroyWindow(window);
-            glfwTerminate();
-            return -1;
-        }
-        
-        ImGuiIO& io = ImGui::GetIO();
-        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-        
-        ImGui::StyleColorsDark();
-        
-        if (!ImGui_ImplGlfw_InitForOpenGL(window, true)) {
-            std::cerr << "Failed to initialize ImGui GLFW backend" << std::endl;
-            ImGui::DestroyContext();
-            glfwDestroyWindow(window);
-            glfwTerminate();
-            return -1;
-        }
-        
-        if (!ImGui_ImplOpenGL3_Init("#version 330")) {
-            std::cerr << "Failed to initialize ImGui OpenGL3 backend" << std::endl;
-            ImGui_ImplGlfw_Shutdown();
-            ImGui::DestroyContext();
-            glfwDestroyWindow(window);
-            glfwTerminate();
-            return -1;
-        }
-        
-        // Setup OpenGL state
-        glEnable(GL_DEPTH_TEST);
-        glLineWidth(2.0f);
-        
-        // Initialize renderer after OpenGL is ready
-        std::cerr << "Initializing MeshRenderer..." << std::endl;
-        renderer = new MeshRenderer();
-        std::cerr << "MeshRenderer initialized successfully" << std::endl;
-        
-        // Build initial sphere
-        buildSphere();
-        
-        // Main loop
-        while (!glfwWindowShouldClose(window)) {
-            try {
-                glfwPollEvents();
-                
-                // Rebuild sphere if needed
-                if (appState.needsRebuild) {
-                    buildSphere();
-                }
-                
-                // Get framebuffer size
-                int displayWidth, displayHeight;
-                glfwGetFramebufferSize(window, &displayWidth, &displayHeight);
-                
-                // Update camera projection
-                float aspect = static_cast<float>(displayWidth) / static_cast<float>(displayHeight);
-                camera.setPerspective(45.0f, aspect, 0.1f, 100.0f);
-                
-                // Clear screen
-                glViewport(0, 0, displayWidth, displayHeight);
-                glClearColor(0.2f, 0.2f, 0.25f, 1.0f);
-                glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-                
-                // Render meshes
-                Eigen::Matrix4f viewProj = camera.getProjectionMatrix() * camera.getViewMatrix();
-                
-                if (appState.showPrimal) {
-                    renderer->renderPrimal(viewProj, Eigen::Vector3f(1.0f, 0.0f, 0.0f)); // Red
-                }
-                
-                if (appState.showDual) {
-                    renderer->renderDual(viewProj, Eigen::Vector3f(0.0f, 0.0f, 0.0f)); // Black
-                }
-                
-                if (appState.showTriangles) {
-                    renderer->renderTriangles(viewProj, Eigen::Vector3f(0.0f, 1.0f, 0.0f)); // Green
-                }
-                
-                // Render UI
-                ImGui_ImplOpenGL3_NewFrame();
-                ImGui_ImplGlfw_NewFrame();
-                ImGui::NewFrame();
-                
-                renderUI();
-                
-                ImGui::Render();
-                ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-                
-                glfwSwapBuffers(window);
-            } catch (const std::exception& e) {
-                std::cerr << "ERROR in render loop: " << e.what() << std::endl;
-                printStackTrace();
-                // Continue running but skip this frame
-            } catch (...) {
-                std::cerr << "UNKNOWN ERROR in render loop" << std::endl;
-                printStackTrace();
-                // Continue running but skip this frame
-            }
-        }
-        
-        // Cleanup
-        if (renderer) {
-            delete renderer;
-            renderer = nullptr;
-        }
-        
-        ImGui_ImplOpenGL3_Shutdown();
-        ImGui_ImplGlfw_Shutdown();
-        ImGui::DestroyContext();
-        
-        glfwDestroyWindow(window);
-        glfwTerminate();
-        
-        return 0;
-    } catch (const std::exception& e) {
-        std::cerr << "FATAL ERROR in main(): " << e.what() << std::endl;
-        printStackTrace();
-        if (renderer) {
-            delete renderer;
-            renderer = nullptr;
-        }
-        glfwTerminate();
-        return -1;
-    } catch (...) {
-        std::cerr << "UNKNOWN FATAL ERROR in main()" << std::endl;
-        printStackTrace();
-        if (renderer) {
-            delete renderer;
-            renderer = nullptr;
-        }
-        glfwTerminate();
-        return -1;
+
+  GLFWwindow* window = glfwCreateWindow(kWindowWidth, kWindowHeight, "Spherical Tiling Viewer", nullptr, nullptr);
+  if (!window) {
+    std::cerr << "Failed to create GLFW window\n";
+    glfwTerminate();
+    return 1;
+  }
+
+  glfwMakeContextCurrent(window);
+  glfwSwapInterval(1);
+
+  if (!gladLoadGL(glfwGetProcAddress)) {
+    std::cerr << "Failed to initialize GLAD\n";
+    glfwDestroyWindow(window);
+    glfwTerminate();
+    return 1;
+  }
+
+  AppState state;
+  state.renderer = std::make_shared<MapRenderer>();
+  state.renderer->setPerformanceMode(state.performanceMode);
+  state.camera.setPerspective(45.0f, static_cast<float>(kWindowWidth) / static_cast<float>(kWindowHeight), kCameraNearPlane, 100.0f);
+  std::string textureError;
+  if (state.renderer->loadRasterImage("assets/earth/blue_marble_5400x2700_december.jpg", textureError)) {
+    state.earthStatus = "Loaded assets/earth/blue_marble_5400x2700_december.jpg";
+  } else {
+    state.earthStatus = "Earth raster load failed: " + textureError;
+  }
+
+  glfwSetWindowUserPointer(window, &state);
+  glfwSetFramebufferSizeCallback(window, framebufferSizeCallback);
+  glfwSetMouseButtonCallback(window, mouseButtonCallback);
+  glfwSetCursorPosCallback(window, cursorPosCallback);
+  glfwSetScrollCallback(window, scrollCallback);
+  int framebufferWidth, framebufferHeight;
+  glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);
+  framebufferSizeCallback(window, framebufferWidth, framebufferHeight);
+
+  IMGUI_CHECKVERSION();
+  ImGui::CreateContext();
+  ImGui::StyleColorsDark();
+  ImGui_ImplGlfw_InitForOpenGL(window, true);
+  ImGui_ImplOpenGL3_Init(kGlslVersion);
+
+  glEnable(GL_DEPTH_TEST);
+  glClearColor(0.92f, 0.94f, 0.98f, 1.0f);
+
+  try {
+    rebuildMesh(state);
+  } catch (const std::exception& ex) {
+    std::cerr << "Initial mesh build failed: " << ex.what() << '\n';
+  }
+
+  auto lastFrameStart = std::chrono::steady_clock::now();
+  while (!glfwWindowShouldClose(window)) {
+    const auto frameStarted = std::chrono::steady_clock::now();
+    const double elapsedSeconds = std::chrono::duration<double>(frameStarted - lastFrameStart).count();
+    lastFrameStart = frameStarted;
+    glfwPollEvents();
+
+    if (state.needsRebuild) {
+      try {
+        applyPerformanceDefaults(state);
+        rebuildMesh(state);
+      } catch (const std::exception& ex) {
+        std::cerr << "Mesh rebuild failed: " << ex.what() << '\n';
+        state.needsRebuild = false;
+      }
     }
+
+    ImGui_ImplOpenGL3_NewFrame();
+    ImGui_ImplGlfw_NewFrame();
+    ImGui::NewFrame();
+    renderUi(state);
+    ImGui::Render();
+
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    Eigen::Matrix4f vp = state.camera.getProjectionMatrix() * state.camera.getViewMatrix();
+    vp.leftCols<3>() /= static_cast<float>(state.mesh->getRadius());
+    glm::mat4 glmVp;
+    std::memcpy(&glmVp[0][0], vp.data(), 16 * sizeof(float));
+    const auto pixel = cursorPixel(window, state);
+    state.hoveredTile = state.renderer->render(
+        MapViewState{glmVp, state.camera.getEyePosition(), computeMorphFactor(state),
+                     state.useLocalHexPatches, std::min(elapsedSeconds, 0.05), state.selectedTile},
+        getVisibility(state), pixel);
+    if (state.clickPending && pixel) {
+      state.selectedTile = state.hoveredTile;
+    }
+    state.clickPending = false;
+
+    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+    glfwSwapBuffers(window);
+    const auto frameFinished = std::chrono::steady_clock::now();
+    const double frameMs = std::chrono::duration<double, std::milli>(frameFinished - frameStarted).count();
+    state.frameTimeMs = state.frameTimeMs <= 0.0 ? frameMs : (state.frameTimeMs * 0.9 + frameMs * 0.1);
+  }
+
+  ImGui_ImplOpenGL3_Shutdown();
+  ImGui_ImplGlfw_Shutdown();
+  ImGui::DestroyContext();
+  state.renderer.reset();
+  glfwDestroyWindow(window);
+  glfwTerminate();
+  return 0;
 }
